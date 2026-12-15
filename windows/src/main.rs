@@ -8,6 +8,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod identity;
+#[cfg(windows)]
 mod net;
 #[cfg(windows)]
 mod settings;

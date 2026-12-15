@@ -2,6 +2,31 @@
 
 Everything that changed in Netr, newest first.
 
+## Unreleased
+
+### New
+
+- **Stable application identity.** The Windows build now claims the
+  `E4crypt3d.Netr` AppUserModelID and registers its display name and icon
+  under `HKCU\Software\Classes\AppUserModelId`, so the shell groups the
+  pill, the popup and any pinned shortcut under one app instead of an anonymous
+  executable.
+
+### Fixed
+
+- **The taskbar indicator no longer disappears behind the Windows 11
+  taskbar.** Explorer's taskbar XAML islands can be raised above a topmost
+  window, which left the pill invisible while it still reported itself
+  visible. Netr now watches window z-order changes (`EVENT_OBJECT_REORDER`) and
+  lifts the pill (and the popup, when open) back above the taskbar as soon as
+  the taskbar has covered it, with the 1-second tick as a fallback check.
+- **Launching Netr while it is already running now opens the popup.** A second
+  copy posts a message to the running instance (opening its card) and exits,
+  instead of silently hitting the single-instance mutex and appearing to do
+  nothing — which made clicking a pinned shortcut or Start menu entry look
+  broken.
+- The taskbar indicator is re-docked after an Explorer restart.
+
 ## 0.3.1 - 15 December 2026
 
 ### Changed

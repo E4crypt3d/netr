@@ -27,7 +27,7 @@ use netr::core::{
     session_label, totals, Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
 };
 
-use crate::{net, settings, startup};
+use crate::{identity, net, settings, startup};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
@@ -47,17 +47,20 @@ use windows_sys::Win32::System::Registry::{
     REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetDesktopWindow, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_REORDER, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -80,6 +83,11 @@ macro_rules! errln {
 
 const MUTEX_NAME: &str = "Local\\Netr";
 const TASKBAR_CREATED: &str = "TaskbarCreated";
+const BAR_CLASS: &str = "NetrBarWindow";
+/// Posted to the running instance when a second copy is launched, so the
+/// pinned shortcut / Start menu entry visibly opens the popup instead of
+/// silently hitting the single-instance mutex.
+const SHOW_POPUP_NAME: &str = "NetrShowPopup";
 const TIMER_REFRESH: usize = 1;
 /// One sample per second, matching the GNOME extension's default interval.
 const REFRESH_MS: u32 = 1_000;
@@ -165,6 +173,7 @@ impl LinkIcon {
 }
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static SHOW_POPUP_MSG: AtomicU32 = AtomicU32::new(0);
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -1279,6 +1288,7 @@ impl App {
             unsafe { ShowWindow(bar, SW_SHOWNOACTIVATE) };
             self.bar_shown = true;
         }
+        ensure_above_taskbar(bar);
         self.bar_text = text;
         self.bar_width = width;
         self.bar_key = key;
@@ -1307,6 +1317,9 @@ impl App {
                     ShowWindow(self.bar, SW_HIDE);
                 }
             }
+        }
+        if visible {
+            ensure_above_taskbar(self.bar);
         }
     }
 
@@ -1434,22 +1447,32 @@ unsafe fn present_layered(
 
 // ---- window procedures ---------------------------------------------------
 
-/// Toggle the popup window. Renders before showing so the first frame is
+/// Open the popup window. Renders before showing so the first frame is
 /// already complete, and never pumps messages while `App` is borrowed.
-fn toggle_popup() {
+fn open_popup() {
     let popup = match with_app(|app| app.popup) {
         Some(popup) if !popup.is_null() => popup,
         _ => return,
     };
     unsafe {
-        if IsWindowVisible(popup) != 0 {
-            ShowWindow(popup, SW_HIDE);
-            return;
-        }
         with_app(|app| app.render_popup());
         ShowWindow(popup, SW_SHOW);
         SetForegroundWindow(popup);
+        ensure_above_taskbar(popup);
     }
+}
+
+/// Clicking the pill toggles the card.
+fn toggle_popup() {
+    let popup = match with_app(|app| app.popup) {
+        Some(popup) if !popup.is_null() => popup,
+        _ => return,
+    };
+    if unsafe { IsWindowVisible(popup) } != 0 {
+        unsafe { ShowWindow(popup, SW_HIDE) };
+        return;
+    }
+    open_popup();
 }
 
 /// Where the visible popup card should go: anchored above the taskbar pill
@@ -1613,8 +1636,82 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     unsafe { (*APP.0.get()).as_mut().map(f) }
 }
 
-/// One timer tick: sample, refresh the taskbar indicator and repaint the
-/// popup if it is open.
+/// Event hook: `EVENT_OBJECT_REORDER` is reported against the desktop window
+/// whenever top-level windows change z-order. Explorer's taskbar XAML islands
+/// climb above the pill on such a change; lifting it here makes it come back
+/// immediately, without polling for it.
+unsafe extern "system" fn zorder_changed(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_REORDER || hwnd != GetDesktopWindow() {
+        return;
+    }
+    with_app(|app| {
+        if !app.bar.is_null() && app.bar_shown {
+            ensure_above_taskbar(app.bar);
+        }
+        if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
+            ensure_above_taskbar(app.popup);
+        }
+    });
+}
+
+/// Put a Netr window back in front of Explorer when the taskbar has
+/// swallowed it.
+///
+/// Windows 11's taskbar is a stack of XAML islands
+/// (`XamlExplorerHostIslandWindow_WASDK`, `TopLevelWindowForOverflowXamlIsland`,
+/// ...) that get raised independently of the taskbar window. They can end up
+/// above a `WS_EX_TOPMOST` popup, which leaves the pill invisible while
+/// `IsWindowVisible` still reports true — the indicator vanishes from the
+/// taskbar within seconds of launch, as reported in issue #1. Re-asserting
+/// topmost only when the taskbar is found above us avoids a permanent z-order
+/// fight with Explorer.
+fn ensure_above_taskbar(window: HWND) {
+    // GW_HWNDPREV: the window immediately above `window` in z-order.
+    const GW_HWNDPREV: u32 = 3;
+    unsafe {
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        if taskbar.is_null() {
+            return;
+        }
+        let mut above = GetWindow(window, GW_HWNDPREV);
+        let mut buried = false;
+        // Bounded walk: the taskbar is close to the top, but never loop
+        // forever if the window tree changes underneath us.
+        for _ in 0..64 {
+            if above.is_null() {
+                break;
+            }
+            if above == taskbar {
+                buried = true;
+                break;
+            }
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        if buried {
+            SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
+/// One timer tick: sample, refresh the taskbar indicator, lift it back above
+/// Explorer if the taskbar has covered it, and repaint the popup if it is
+/// open. The z-order check rides on this tick instead of a second timer.
 fn tick() {
     with_app(|app| {
         app.sample();
@@ -1622,6 +1719,7 @@ fn tick() {
         app.sync_bar_visibility();
         if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
             app.render_popup();
+            ensure_above_taskbar(app.popup);
         }
     });
 }
@@ -1692,6 +1790,13 @@ unsafe extern "system" fn bar_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let show = SHOW_POPUP_MSG.load(Ordering::Relaxed);
+    if show != 0 && message == show {
+        // A second copy was launched (pinned icon, Start menu, double-click on
+        // the exe): open the card instead of appearing to do nothing.
+        open_popup();
+        return 0;
+    }
     match message {
         WM_LBUTTONUP => {
             toggle_popup();
@@ -2007,12 +2112,25 @@ pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+        // Claim the app identity before any window exists: the shell then
+        // groups the pill, the popup and any pinned shortcut under one AUMID
+        // instead of treating this as an anonymous exe.
+        identity::register();
+        let show_popup = RegisterWindowMessageW(wide(SHOW_POPUP_NAME).as_ptr());
+        SHOW_POPUP_MSG.store(show_popup, Ordering::Relaxed);
+
         // One instance per session, or two timers fight over the indicator.
         let mutex = CreateMutexW(null(), 0, wide(MUTEX_NAME).as_ptr());
         if mutex.is_null() {
             return;
         }
         if GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            // Already running: ask that instance to open its popup, so clicking
+            // the pinned icon or the Start menu entry does something visible.
+            let running = FindWindowW(wide(BAR_CLASS).as_ptr(), null());
+            if !running.is_null() && show_popup != 0 {
+                PostMessageW(running, show_popup, 0, 0);
+            }
             CloseHandle(mutex);
             return;
         }
@@ -2059,7 +2177,7 @@ pub fn run() {
         }
 
         // Taskbar indicator window (per-pixel-alpha layered pill).
-        let bar_class = wide("NetrBarWindow");
+        let bar_class = wide(BAR_CLASS);
         let wc_bar = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(bar_wndproc),
@@ -2176,6 +2294,19 @@ pub fn run() {
 
         SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
 
+        // Z-order changes are delivered to this thread's message loop, so a
+        // buried pill is lifted as soon as Explorer raises something above it
+        // rather than on the next sample tick.
+        let zorder_hook = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            null_mut(),
+            Some(zorder_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -2185,6 +2316,9 @@ pub fn run() {
         // Tear down: kill the timer and destroy the windows. Dropping App
         // releases the GDI surfaces and fonts.
         KillTimer(hwnd, TIMER_REFRESH);
+        if !zorder_hook.is_null() {
+            UnhookWinEvent(zorder_hook);
+        }
         if !bar.is_null() {
             DestroyWindow(bar);
         }

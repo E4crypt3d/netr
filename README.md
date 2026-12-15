@@ -104,6 +104,10 @@ a console window. Left-click the indicator for the popup, which has a
 **Start with Windows** switch; right-click for **Start with Windows** or
 **Exit** as well.
 
+To keep a launcher on the taskbar, right-click `netr-windows-x86_64.exe` and
+choose **Pin to taskbar** — starting Netr from that pin while it is already
+running opens the popup instead of starting a second copy.
+
 > **SmartScreen warning?** The binary is unsigned, so Windows may show a
 > warning. Choose **More info**, then **Run anyway**.
 
