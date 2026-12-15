@@ -1,7 +1,11 @@
-//! Netr for Windows: a native notification-area network monitor.
+//! Netr for Windows: a native taskbar network monitor.
 //!
-//! No Electron, no WebView, no Tauri. One hidden message window owns the tray
-//! icon and a 1-second timer; a borderless popup window is painted with GDI.
+//! No Electron, no WebView, no Tauri. A borderless GNOME-style indicator sits
+//! on the taskbar with a popup card; one hidden message window owns the
+//! 1-second timer. The binary uses the Windows GUI subsystem so it never opens
+//! a console window.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod net;

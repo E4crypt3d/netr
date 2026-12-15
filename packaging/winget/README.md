@@ -38,10 +38,10 @@ The letter is the first character of the publisher, lowercased (`e`).
 
    ```bash
    python3 packaging/winget/generate.py \
-     --version 0.2.0 \
+     --version 0.3.0 \
      --x64 dist/netr-windows-x86_64.exe \
      --arm64 dist/netr-windows-aarch64.exe \
-     --out packaging/winget/manifests/e/E4crypt3d/Netr/0.2.0
+     --out packaging/winget/manifests/e/E4crypt3d/Netr/0.3.0
    ```
 
    The script computes each `InstallerSha256` from the file it is given, so the
@@ -50,7 +50,7 @@ The letter is the first character of the publisher, lowercased (`e`).
 3. Validate with the winget client on Windows:
 
    ```powershell
-   winget validate .\packaging\winget\manifests\e\E4crypt3d\Netr\0.2.0
+   winget validate .\packaging\winget\manifests\e\E4crypt3d\Netr\0.3.0
    ```
 
 4. Fork `microsoft/winget-pkgs`, copy the version folder into

@@ -1,5 +1,5 @@
 cask "netr" do
-  version "0.2.0"
+  version "0.3.0"
   sha256 "REPLACE_WITH_SHA256_OF_netr-macos-universal"
 
   url "https://github.com/E4crypt3d/netr/releases/download/v#{version}/netr-macos-universal",

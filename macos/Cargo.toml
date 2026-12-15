@@ -1,8 +1,9 @@
 [package]
 name = "netr-macos"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Netr for macOS: native menu bar network monitor in pure Rust"
+authors = ["E4crypt3d"]
+description = "Netr for macOS: native menu bar network speed monitor in pure Rust"
 license = "MIT"
 repository = "https://github.com/E4crypt3d/netr"
 

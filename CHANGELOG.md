@@ -2,6 +2,44 @@
 
 Everything that changed in Netr, newest first.
 
+## 0.3.0 - 15 December 2026
+
+### New
+
+- **GNOME-style taskbar indicator on Windows.** The notification-area icon is
+  replaced by a rounded pill docked on the taskbar with the link-state icon and
+  live download/upload rates, or just the icon when panel rates are hidden.
+  Clicking it opens the GNOME-like popup; right-click gives **Start with
+  Windows** / **Exit**.
+- **Application logo and metadata.** The Windows executable embeds the Netr
+  icon (`assets/netr.ico`) and version information with **E4crypt3d** as author
+  and company, a product description, comments and MIT copyright, and loads
+  the same icon for its windows. The GNOME extension ships the PNG logo and
+  the README shows it in the header.
+- **Resource build step.** `windows/build.rs` compiles `windows/netr.rc` with
+  `windres` (GNU) or `rc.exe` (MSVC/Windows SDK) without adding a crate
+  dependency.
+
+### Changed
+
+- The Windows binary now uses the GUI subsystem, so it never opens a console
+  window.
+- The taskbar indicator follows the taskbar's light/dark theme, hides with the
+  taskbar, caches its label (no formatting or allocation when unchanged) and
+  only repaints when the icon or text changes.
+- The Windows preview/benchmark modes now render and time the taskbar indicator
+  alongside the popup; the old tray-icon renderer and icon preview example were
+  removed.
+- Cargo package metadata lists E4crypt3d as author with updated descriptions;
+  the winget description now reflects the taskbar indicator.
+
+### Fixed
+
+- Taskbar indicator right-click menu now uses the indicator window as owner,
+  and repositioning also runs on `WM_DISPLAYCHANGE` in addition to
+  `WM_SETTINGCHANGE` and Explorer restarts.
+- README and screenshots updated for the taskbar indicator and logo.
+
 ## 0.2.0 - 15 December 2026
 
 ### New
