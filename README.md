@@ -104,6 +104,14 @@ a console window. Left-click the indicator for the popup, which has a
 **Start with Windows** switch; right-click for **Start with Windows** or
 **Exit** as well.
 
+Netr also keeps an icon in the notification area. The pill is a live window and
+disappears when Netr exits, so the tray icon is what keeps the app reachable:
+left-click it for the popup, right-click it for the same **Start with Windows**
+/ **Exit** menu. To keep a launcher on the taskbar, right-click
+`netr-windows-x86_64.exe` and choose **Pin to taskbar** — starting Netr from
+that pin while it is already running opens the popup instead of starting a
+second copy.
+
 > **SmartScreen warning?** The binary is unsigned, so Windows may show a
 > warning. Choose **More info**, then **Run anyway**.
 
