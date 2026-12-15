@@ -1,0 +1,395 @@
+name: Release
+
+# Tests all three platforms and publishes one release with every artifact:
+# the GNOME extension bundle, the Windows binaries and the macOS binaries.
+#
+# Runs each platform's tests on its own runner first: the GNOME extension on
+# Ubuntu, the Windows app on Windows (plus a wine smoke run on Ubuntu), and the
+# macOS app on macOS. A release is only tagged when all suites pass.
+#
+# Triggered automatically when code lands on main, or manually. The version in
+# gnome/version.json is the release; windows/version.json and
+# macos/version.json must match it. Bump the version and push; that is the whole
+# protocol, and no check can disagree with the tag because the tag is made from
+# this value.
+#
+# If the version is already tagged, nothing new is published: the same build
+# runs, the tag is left alone, and the artifacts on that release are replaced in
+# place, so a re-run always ships the code that is on main.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'gnome/**'
+      - 'windows/**'
+      - 'macos/**'
+      - 'packaging/**'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test-linux:
+    name: Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install GJS
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gjs libglib2.0-bin
+
+      - name: GNOME extension tests
+        run: gjs -m gnome/tests/sampler.test.js
+
+  test-windows:
+    name: Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Windows library and app tests
+        run: cargo test --locked --manifest-path windows/Cargo.toml
+
+  # The sampling math is plain Rust, so it runs on Linux too; and the real
+  # Windows binary can be rendered and benchmarked under wine without a Windows
+  # runner. This is how the popup layout is checked in CI.
+  smoke:
+    name: Smoke (Linux + wine)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install wine and the mingw linker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wine64 gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Library tests (native)
+        run: cargo test --locked --lib --manifest-path windows/Cargo.toml
+
+      - name: Build the Windows binary
+        run: cargo build --release --locked --manifest-path windows/Cargo.toml --target x86_64-pc-windows-gnu
+
+      - name: Render the popup and check it
+        run: |
+          set -euo pipefail
+          wine windows/target/x86_64-pc-windows-gnu/release/netr.exe --preview "$RUNNER_TEMP/netr.bmp"
+          test -s "$RUNNER_TEMP/netr.bmp"
+          test -s "$RUNNER_TEMP/netr-offline.bmp"
+          file "$RUNNER_TEMP/netr.bmp"
+
+      - name: Dump the sampled interfaces
+        run: wine windows/target/x86_64-pc-windows-gnu/release/netr.exe --dump
+
+      - name: Benchmark the sample and paint paths
+        run: wine windows/target/x86_64-pc-windows-gnu/release/netr.exe --bench 500
+
+  windows-build:
+    name: Build Windows binaries
+    needs: [test-windows]
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Add Rust targets
+        run: rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+
+      - name: Build x86_64
+        run: cargo build --release --locked --manifest-path windows/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Build aarch64
+        run: cargo build --release --locked --manifest-path windows/Cargo.toml --target aarch64-pc-windows-msvc
+
+      - name: Stage the binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "windows/target/x86_64-pc-windows-msvc/release/netr.exe" "dist/netr-windows-x86_64.exe"
+          Copy-Item "windows/target/aarch64-pc-windows-msvc/release/netr.exe" "dist/netr-windows-aarch64.exe"
+          Get-ChildItem dist
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: netr-windows
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    name: Build macOS app
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: macOS tests
+        run: cargo test --locked --lib --manifest-path macos/Cargo.toml
+
+      - name: Build Apple Silicon
+        run: cargo build --release --locked --manifest-path macos/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Build Intel
+        run: cargo build --release --locked --manifest-path macos/Cargo.toml --target x86_64-apple-darwin
+
+      - name: Make the universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp macos/target/aarch64-apple-darwin/release/netr dist/netr-macos-arm64
+          cp macos/target/x86_64-apple-darwin/release/netr dist/netr-macos-x86_64
+          chmod +x dist/netr-macos-arm64 dist/netr-macos-x86_64
+          lipo -create -output dist/netr-macos-universal dist/netr-macos-arm64 dist/netr-macos-x86_64
+          chmod +x dist/netr-macos-universal
+          lipo -info dist/netr-macos-universal
+
+      - name: Package the macOS binaries
+        run: |
+          set -euo pipefail
+          cd dist
+          zip -9 -q netr-macos.zip netr-macos-universal netr-macos-arm64 netr-macos-x86_64
+          ls -lh
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: netr-macos
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Tag and release
+    needs: [test-linux, test-windows, smoke, windows-build, macos]
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      !contains(github.event.head_commit.message, '[skip release]')
+    steps:
+      - name: Check out the full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Windows binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: netr-windows
+          path: dist
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: netr-macos
+          path: dist
+
+      - name: Install packaging tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libglib2.0-bin zip jq
+
+      - name: Build the extension bundle
+        id: bundle
+        run: |
+          set -euo pipefail
+          ext="gnome/netr@e4crypt3d.github.io"
+          uuid="$(jq -r .uuid "$ext/metadata.json")"
+          [ -n "$uuid" ] && [ "$uuid" != "null" ] || { echo "::error::metadata.json has no uuid"; exit 1; }
+
+          # Ship exactly what GNOME Shell needs, and nothing else: no tests, no
+          # docs, no build or install scripts. The compiled schema has to be in
+          # the bundle, having just rebuilt it from the XML.
+          glib-compile-schemas "$ext/schemas"
+          rm -rf "$ext/build" && mkdir -p "$ext/build/schemas" "$ext/build/lib"
+          cp "$ext/metadata.json" "$ext/extension.js" "$ext/stylesheet.css" LICENSE "$ext/build/"
+          cp "$ext/lib/"*.js "$ext/build/lib/"
+          cp "$ext/schemas/"*.gschema.xml "$ext/schemas/gschemas.compiled" "$ext/build/schemas/"
+
+          mkdir -p gnome/dist
+          (cd "$ext/build" && zip -9 -q -r "$GITHUB_WORKSPACE/gnome/dist/${uuid}.shell-extension.zip" .)
+
+          echo "bundle=gnome/dist/${uuid}.shell-extension.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Check the bundle before publishing it
+        run: |
+          set -euo pipefail
+          bundle="${{ steps.bundle.outputs.bundle }}"
+          echo "Bundle: $bundle"
+          unzip -l "$bundle"
+
+          for required in metadata.json extension.js stylesheet.css LICENSE \
+                          lib/sampler.js lib/sysfs.js schemas/gschemas.compiled; do
+            unzip -Z1 "$bundle" | grep -qx "$required" || { echo "::error::$required missing from bundle"; exit 1; }
+          done
+
+          # The metadata must sit at the root and the UUID must be a namespace
+          # the extension site accepts (id@domain), not the placeholder @local.
+          uuid="$(unzip -p "$bundle" metadata.json | jq -r .uuid)"
+          case "$uuid" in
+            *@*.*) ;;
+            *) echo "::error::uuid '$uuid' is not of the form id@domain"; exit 1 ;;
+          esac
+          unzip -Z1 "$bundle" | grep -qx 'install.sh' && { echo "::error::install.sh must not ship in the bundle"; exit 1; }
+          echo "Bundle looks good: $uuid"
+
+      - name: Package the Windows build
+        run: |
+          set -euo pipefail
+          test -f dist/netr-windows-x86_64.exe
+          test -f dist/netr-windows-aarch64.exe
+          (cd dist && zip -9 -q netr-windows.zip netr-windows-x86_64.exe netr-windows-aarch64.exe)
+          ls -lh dist
+
+      - name: Work out the next version
+        id: version
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet
+          next="$(jq -r .version gnome/version.json)"
+
+          if ! [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::gnome/version.json version '$next' is not X.Y.Z"
+            exit 1
+          fi
+
+          for f in windows/version.json macos/version.json; do
+            other="$(jq -r .version "$f")"
+            [ "$other" = "$next" ] || { echo "::error::$f version '$other' does not match gnome/version.json '$next'"; exit 1; }
+          done
+
+          if git rev-parse -q --verify "refs/tags/v${next}" >/dev/null; then
+            # Already tagged: no second tag and no second version, but the
+            # build below still runs and replaces this release's assets.
+            echo "v${next} is already released; its assets will be replaced."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "version=$next" >> "$GITHUB_OUTPUT"
+          echo "tag=v${next}" >> "$GITHUB_OUTPUT"
+
+      - name: Create the tag
+        if: steps.version.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.version.outputs.tag }}" -m "Netr ${{ steps.version.outputs.version }}"
+          git push origin "${{ steps.version.outputs.tag }}"
+
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          asset="$(basename "${{ steps.bundle.outputs.bundle }}")"
+          {
+            echo "### GNOME Shell"
+            echo
+            echo "Install with:"
+            echo
+            echo '```'
+            echo "gnome-extensions install --force ${asset}"
+            echo '```'
+            echo
+            echo "Then log out and back in, and enable **Netr** in the Extensions app."
+            echo
+            echo "Or unpack it yourself into \`~/.local/share/gnome-shell/extensions/\`."
+            echo
+            echo "### Windows 10/11"
+            echo
+            echo "Download \`netr-windows-x86_64.exe\` (or \`netr-windows-aarch64.exe\` for ARM64) and run it."
+            echo "No installer, no admin rights."
+            echo
+            echo "Or unzip \`netr-windows.zip\` to get both binaries."
+            echo
+            echo "### macOS"
+            echo
+            echo "Download \`netr-macos-universal\` (Apple Silicon + Intel), make it executable and run it:"
+            echo
+            echo '```'
+            echo 'chmod +x netr-macos-universal'
+            echo './netr-macos-universal'
+            echo '```'
+            echo
+            echo "Or unzip \`netr-macos.zip\` for the universal and architecture-specific binaries."
+            echo
+            echo "Full changelog: https://github.com/${GITHUB_REPOSITORY}/compare/${{ steps.version.outputs.tag }}...HEAD"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Publish the release
+        if: steps.version.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -f "${{ steps.bundle.outputs.bundle }}"
+          test -f dist/netr-windows.zip
+          test -f dist/netr-windows-x86_64.exe
+          test -f dist/netr-windows-aarch64.exe
+          test -f dist/netr-macos.zip
+          test -f dist/netr-macos-universal
+          test -f dist/netr-macos-arm64
+          test -f dist/netr-macos-x86_64
+          gh release create "${{ steps.version.outputs.tag }}" \
+            "${{ steps.bundle.outputs.bundle }}" \
+            dist/netr-windows.zip \
+            dist/netr-windows-x86_64.exe \
+            dist/netr-windows-aarch64.exe \
+            dist/netr-macos.zip \
+            dist/netr-macos-universal \
+            dist/netr-macos-arm64 \
+            dist/netr-macos-x86_64 \
+            --title "Netr ${{ steps.version.outputs.version }}" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
+      # The version is already tagged and released, so there is nothing to
+      # publish, but what is on main has changed since that tag. Upload the
+      # artifacts built above over the existing ones, and refresh the notes, so
+      # the release always matches the tree it was built from.
+      - name: Replace the assets on the existing release
+        if: steps.version.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.version.outputs.tag }}"
+          test -f "${{ steps.bundle.outputs.bundle }}"
+          test -f dist/netr-windows.zip
+          test -f dist/netr-windows-x86_64.exe
+          test -f dist/netr-windows-aarch64.exe
+          test -f dist/netr-macos.zip
+          test -f dist/netr-macos-universal
+          test -f dist/netr-macos-arm64
+          test -f dist/netr-macos-x86_64
+
+          # Tagged but never released (an interrupted run): create it now.
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "Netr ${{ steps.version.outputs.version }}" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+          gh release upload "$tag" \
+            "${{ steps.bundle.outputs.bundle }}" \
+            dist/netr-windows.zip \
+            dist/netr-windows-x86_64.exe \
+            dist/netr-windows-aarch64.exe \
+            dist/netr-macos.zip \
+            dist/netr-macos-universal \
+            dist/netr-macos-arm64 \
+            dist/netr-macos-x86_64 \
+            --clobber
+
+          gh release edit "$tag" --notes-file "$RUNNER_TEMP/notes.md"

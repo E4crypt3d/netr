@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.netr"
+          path="/org/gnome/shell/extensions/netr/">
+    <key name="interval" type="i">
+      <range min="1" max="10"/>
+      <default>1</default>
+      <summary>Sample interval in seconds</summary>
+      <description>How often the byte counters are read. One second is the default; higher values use less CPU.</description>
+    </key>
+    <key name="use-bits" type="b">
+      <default>false</default>
+      <summary>Show rates in bits per second</summary>
+      <description>Off: bytes per second (KB/s, MB/s). On: bits per second (Kbps, Mbps).</description>
+    </key>
+    <key name="show-panel-rates" type="b">
+      <default>true</default>
+      <summary>Show download and upload rates in the panel</summary>
+      <description>When off, the panel shows only the link state icon.</description>
+    </key>
+    <key name="show-inactive" type="b">
+      <default>false</default>
+      <summary>List down interfaces in the popup</summary>
+      <description>Show interfaces that have no carrier, so they can be seen as down rather than hidden.</description>
+    </key>
+    <key name="history-seconds" type="i">
+      <range min="30" max="300"/>
+      <default>60</default>
+      <summary>Graph history length in seconds</summary>
+      <description>How much traffic history the popup graph keeps.</description>
+    </key>
+  </schema>
+</schemalist>

@@ -1,0 +1,41 @@
+[package]
+name = "netr-macos"
+version = "0.1.0"
+edition = "2021"
+description = "Netr for macOS: native menu bar network monitor in pure Rust"
+license = "MIT"
+repository = "https://github.com/E4crypt3d/netr"
+
+[[bin]]
+name = "netr"
+path = "src/main.rs"
+
+# The sampling math is plain Rust with no macOS dependency, so the library
+# target lets `cargo test --lib` run on any platform.
+[lib]
+name = "netr_macos"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSGeometry",
+    "NSNotification", "NSProcessInfo", "NSString", "NSTimer", "NSURL",
+    "NSUserDefaults", "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication", "NSAppearance", "NSBezierPath", "NSButton", "NSColor",
+    "NSControl", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage",
+    "NSMenu", "NSMenuItem", "NSNib", "NSPanel", "NSPopover", "NSResponder",
+    "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton",
+    "NSStatusItem", "NSText", "NSView", "NSViewController", "NSWindow",
+    "NSWorkspace",
+] }
+libc = "0.2"
