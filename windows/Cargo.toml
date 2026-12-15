@@ -1,6 +1,6 @@
 [package]
 name = "netr"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["E4crypt3d"]
 description = "Netr for Windows: GNOME-style taskbar network speed monitor in pure Rust"
