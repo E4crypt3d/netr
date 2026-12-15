@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod net;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod ui;

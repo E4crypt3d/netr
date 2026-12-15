@@ -26,10 +26,25 @@ macOS menu bar, or your GNOME top bar, with a clean popup that breaks traffic
 down per interface. It is written natively for every platform: no Electron, no
 WebView, no shared GUI framework and no background service.
 
+## Screenshots
+
+**GNOME Shell** — rates in the top bar, details in the popup:
+
+![Netr on GNOME Shell](docs/screenshots/gnome.png)
+
+**Windows 11** — rates drawn directly inside the notification-area icon, popup on click:
+
+![Netr on Windows 11](docs/screenshots/windows.png)
+
+**macOS** — link-state icon and rates in the menu bar, popover on click:
+
+![Netr on macOS](docs/screenshots/macos.png)
+
 ## What you get
 
 | | |
 |---|---|
+| **Speed at a glance** | Live rates without opening anything: GNOME top bar, directly inside the Windows tray icon, and in the macOS menu bar. |
 | **Per-interface rates** | Live download and upload speeds for every active network interface. |
 | **Link type detection** | Wi-Fi, Ethernet and VPN interfaces are labelled automatically. |
 | **Honest offline state** | Shows `Offline` when nothing can reach the network instead of a stale zero. |
@@ -81,8 +96,10 @@ distributions).
    - `netr-windows-aarch64.exe` for ARM64 devices.
 3. Run the `.exe`. There is no installer and no admin prompt.
 
-Netr appears in the notification area. Right-click the tray icon for **Start
-with Windows** or **Exit**.
+Netr appears in the notification area. The tray icon itself shows the live
+rates (green download on top, blue upload below, or red `OFF` when offline), so
+you can read the speed without clicking. Left-click for the popup, right-click
+for **Start with Windows** or **Exit**.
 
 > **SmartScreen warning?** The binary is unsigned, so Windows may show a
 > warning. Choose **More info**, then **Run anyway**.
@@ -98,8 +115,10 @@ chmod +x netr-macos-universal
 ./netr-macos-universal
 ```
 
-Netr appears in the menu bar. Click the item to open the popup, and press
-`Cmd+Q` to quit.
+Netr appears in the menu bar with a link-state icon and the live download and
+upload rates. Click the item to open the popover, right-click for **Start at
+Login** and **Quit Netr**, and press `Cmd+Q` to quit. The popover has the same
+three switches as the GNOME extension.
 
 > **Blocked by Gatekeeper?** If macOS refuses to open the unsigned binary,
 > clear the quarantine flag first:
@@ -126,13 +145,19 @@ All artifacts are attached to every release:
 ## Using Netr
 
 - The panel, tray or menu bar shows the current download and upload rates with
-  a link-state icon. When nothing can reach the network it shows `Offline`.
+  a link-state icon. On Windows the rates are rendered directly into the
+  notification-area icon. When nothing can reach the network it shows `Offline`
+  (or red `OFF` in the Windows tray icon).
 - Open the popup to see download and upload totals, a 60-second traffic graph,
   and one row per interface. Each row shows the interface kind (Wi-Fi, Ethernet
   or VPN), its link state and its current rates.
+- Every popup has the same three switches as the GNOME extension: **Show rates
+  in bits per second**, **Show rates in the panel**, and **List down
+  interfaces**. Windows and macOS remember these settings between runs.
 - **Windows:** left-click the tray icon to toggle the popup, right-click for the
   menu.
-- **macOS:** click the menu bar item to toggle the popover.
+- **macOS:** click the menu bar item to toggle the popover, right-click for
+  **Start at Login** / **Quit Netr**.
 - **GNOME:** click the top bar indicator to open the popup.
 
 ## GNOME extension settings
@@ -176,6 +201,12 @@ Each platform is a self-contained tree with its own build and tests.
 ```bash
 cargo build --release --manifest-path windows/Cargo.toml
 cargo test --lib --manifest-path windows/Cargo.toml
+# Tray icon layout previews (16/20/24/32 px) and renderer benchmark
+cargo run --example icon_preview --manifest-path windows/Cargo.toml -- target/icon-preview
+# Popup/icon preview and benchmarks (Windows binary, runnable under wine)
+netr.exe --preview netr.bmp
+netr.exe --bench 500
+netr.exe --icon-bench 1000
 ```
 
 **macOS** (Rust, AppKit):
@@ -202,6 +233,7 @@ windows/          Rust crate for the Windows tray app
   src/core.rs     sampling math (rates, state, formatting, history)
   src/net.rs      IP Helper API (GetIfTable2)
   src/startup.rs  HKCU Run key
+  src/trayicon.rs pure-Rust tray icon renderer (compact two-line rates)
   src/ui.rs       tray icon, popup window, GDI painting
 macos/            Rust crate for the macOS menu bar app
   src/core.rs     sampling math
@@ -216,6 +248,7 @@ gnome/            GNOME Shell extension (GJS)
   tests/          sampler tests
   install.sh      local install helper
 packaging/        Homebrew cask and winget manifest helpers
+docs/screenshots/ Platform screenshots used in this README
 .github/workflows Unified release workflow and macOS PR check
 ```
 

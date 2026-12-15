@@ -32,9 +32,13 @@ pub fn read_interfaces() -> Vec<InterfaceSample> {
             if ifa.ifa_name.is_null() {
                 continue;
             }
-            // Borrow the name: getifaddrs lists one row per address, so most
-            // rows are duplicates and allocating a String for each was waste.
-            let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+            // Borrow the name: getifaddrs lists one row per address (AF_LINK,
+            // AF_INET, AF_INET6), so most rows are duplicates. Check for
+            // duplicates before allocating the owned String.
+            let name = match std::ffi::CStr::from_ptr(ifa.ifa_name).to_str() {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
             if name == "lo0" || name.starts_with("gif") || name.starts_with("stf") {
                 continue;
             }
@@ -45,18 +49,17 @@ pub fn read_interfaces() -> Vec<InterfaceSample> {
             }
 
             let flags = ifa.ifa_flags as u32;
-            let up = (flags & libc::IFF_UP as u32) != 0
-                && (flags & libc::IFF_RUNNING as u32) != 0;
+            let up = (flags & libc::IFF_UP as u32) != 0 && (flags & libc::IFF_RUNNING as u32) != 0;
 
             let (rx, tx) = counters
                 .iter()
-                .find(|(n, _, _)| *n == name)
+                .find(|(n, _, _)| n == name)
                 .map(|(_, rx, tx)| (*rx, *tx))
                 .unwrap_or((0, 0));
 
             out.push(InterfaceSample {
-                kind: classify(&name),
-                name: name.into_owned(),
+                kind: classify(name),
+                name: name.to_owned(),
                 up,
                 rx_bytes: rx,
                 tx_bytes: tx,
@@ -103,16 +106,17 @@ fn is_wifi(name: &str) -> bool {
 fn read_counters() -> Vec<(String, u64, u64)> {
     let mut out = Vec::new();
     unsafe {
-        let mut mib: [libc::c_int; 6] = [
-            libc::CTL_NET,
-            libc::PF_ROUTE,
-            0,
-            0,
-            libc::NET_RT_IFLIST2,
-            0,
-        ];
+        let mut mib: [libc::c_int; 6] =
+            [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
         let mut len: libc::size_t = 0;
-        if libc::sysctl(mib.as_mut_ptr(), 6, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            6,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
             || len == 0
         {
             return out;
@@ -137,7 +141,11 @@ fn read_counters() -> Vec<(String, u64, u64)> {
             if i32::from(hdr.ifm_type) == libc::RTM_IFINFO2 {
                 if let Some(name) = if_name(hdr.ifm_index as u32, &mut name_buf) {
                     if !name.is_empty() {
-                        out.push((name.to_string(), hdr.ifm_data.ifi_ibytes, hdr.ifm_data.ifi_obytes));
+                        out.push((
+                            name.to_string(),
+                            hdr.ifm_data.ifi_ibytes,
+                            hdr.ifm_data.ifi_obytes,
+                        ));
                     }
                 }
             }
