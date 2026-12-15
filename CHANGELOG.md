@@ -2,6 +2,49 @@
 
 Everything that changed in Netr, newest first.
 
+## 0.2.0 - 15 December 2026
+
+### New
+
+- **Live speeds inside the Windows tray icon.** The notification-area icon now
+  renders download and upload rates directly as compact two-line glyphs
+  (green download on top, blue upload below, red `OFF` when offline), so the
+  speed is visible without clicking. Values use a 4-character compact format
+  (`918K`, `1.8M`, `150M`) and scale crisply from 16 px to 32 px at higher DPI.
+- **Link-state icon on macOS.** The menu bar item now shows an SF Symbol for
+  Wi-Fi, Ethernet, VPN or offline beside the live rates.
+- **README screenshots** for GNOME Shell, Windows 11 and macOS.
+- **Tray icon preview and benchmark tooling:** the `icon_preview` example
+  renders layout candidates at 16/20/24/32 px; the Windows binary gains
+  `--icon-bench` for the full render-to-HICON update path, and `--preview`
+  also writes the tray icon for online and offline states.
+
+### Changed
+
+- Windows now samples and refreshes once per second (matching the GNOME
+  extension's default interval) with one timer, replacing the separate
+  5-second tray timer and popup timer that also double-sampled while the popup
+  was open.
+- Panel text formatting is shared through `panel_text`, so GNOME, Windows and
+  macOS show the same `↓ …  ↑ …` and `Offline` labels.
+- The Windows tray icon follows the taskbar's light/dark theme using the GNOME
+  light and dark palettes.
+- GNOME reuses a single `TextDecoder` when reading sysfs and `/proc/net/dev`.
+
+### Fixed
+
+- Rate calculation rejects NaN, infinite and non-positive elapsed intervals and
+  uses a linear sorted merge instead of O(n²) interface lookups; non-finite or
+  negative rates can no longer render as `NaN` or `inf`.
+- Windows tray updates reuse one DIB/DC/mask, use a zeroed icon mask, destroy a
+  replaced HICON only after the shell accepts the new icon, and retry after a
+  failed update. Early-return startup paths now close the instance mutex.
+- macOS keeps its 1-second timer running in common run-loop modes so rates keep
+  updating while menus or the popover are tracking events; `getifaddrs` no
+  longer allocates strings for duplicate address rows.
+- Added regression tests for ring-buffer peaks after wrap, non-finite elapsed
+  values, sorted/unsorted rate matching, panel formatting and tray icon states.
+
 ## 0.1.0 - 15 December 2026
 
 ### New

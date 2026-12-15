@@ -10,19 +10,20 @@ use std::cell::RefCell;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::NSStringDrawing;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBezierPath, NSColor, NSFont, NSGraphicsContext,
-    NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior, NSStatusBar, NSStatusItem, NSView,
-    NSViewController,
+    NSApplication, NSApplicationActivationPolicy, NSBezierPath, NSCellImagePosition, NSColor,
+    NSFont, NSImage, NSMenu, NSMenuItem, NSPopover, NSPopoverBehavior, NSStatusBar, NSStatusItem,
+    NSView, NSViewController,
 };
 use objc2_foundation::{
-    NSDictionary, NSObject, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSTimer,
+    NSDictionary, NSObject, NSPoint, NSRect, NSRectEdge, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString, NSTimer,
 };
-use objc2_app_kit::NSStringDrawing;
 
 use netr_macos::core::{
-    format_rate, primary_interface, rates_between_into, resolve_state, totals, Connectivity, History,
-    InterfaceSample, LinkKind, Rate,
+    format_rate, panel_text, primary_interface, rates_between_into, resolve_state, totals,
+    Connectivity, History, InterfaceSample, LinkKind, Rate,
 };
 
 const POPUP_W: f64 = 320.0;
@@ -34,6 +35,7 @@ struct AppState {
     rates: Vec<Rate>,
     prev_tick: Option<std::time::Instant>,
     state: Connectivity,
+    total: Rate,
     history: History,
     autostart: bool,
     status_item: Option<Retained<NSStatusItem>>,
@@ -53,6 +55,7 @@ struct AppState {
     graph_rx: Vec<f64>,
     graph_tx: Vec<f64>,
     last_title: String,
+    last_icon: String,
 }
 
 impl AppState {
@@ -63,6 +66,7 @@ impl AppState {
             rates: Vec::new(),
             prev_tick: None,
             state: Connectivity::Online,
+            total: Rate::default(),
             history: History::new(60),
             autostart: crate::startup::is_enabled(),
             status_item: None,
@@ -79,6 +83,7 @@ impl AppState {
             graph_rx: Vec::with_capacity(64),
             graph_tx: Vec::with_capacity(64),
             last_title: String::new(),
+            last_icon: String::new(),
         }
     }
 
@@ -99,19 +104,32 @@ impl AppState {
 
         let online = crate::net::is_online(&self.samples);
         self.state = resolve_state(Some(online), &self.samples);
+        self.total = totals(&self.samples, &self.rates);
 
-        if self.state == Connectivity::Online && elapsed > 0.0 {
-            let t = totals(&self.samples, &self.rates);
-            self.history.push(t.rx, t.tx);
+        if self.state == Connectivity::Online && elapsed > 0.0 && elapsed.is_finite() {
+            self.history.push(self.total.rx, self.total.tx);
         }
     }
 
     fn panel_text(&self) -> String {
+        panel_text(
+            self.state == Connectivity::Online,
+            self.total.rx,
+            self.total.tx,
+        )
+    }
+
+    /// SF Symbol for the current link state, matching the GNOME panel icon.
+    fn icon_symbol(&self) -> &'static str {
         if self.state == Connectivity::Offline {
-            return "Offline".to_string();
+            return "wifi.slash";
         }
-        let t = totals(&self.samples, &self.rates);
-        format!("↓ {}  ↑ {}", format_rate(t.rx, false), format_rate(t.tx, false))
+        match primary_interface(&self.samples).map(|i| i.kind) {
+            Some(LinkKind::Wifi) => "wifi",
+            Some(LinkKind::Vpn) => "lock.shield",
+            Some(LinkKind::Ethernet) | Some(LinkKind::Other) => "network",
+            None => "wifi.slash",
+        }
     }
 
     fn refresh(&mut self) {
@@ -123,6 +141,18 @@ impl AppState {
                 if self.last_title != title {
                     button.setTitle(&NSString::from_str(&title));
                     self.last_title = title;
+                }
+                let symbol = self.icon_symbol();
+                if self.last_icon != symbol {
+                    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                        &NSString::from_str(symbol),
+                        Some(&NSString::from_str("Netr network status")),
+                    ) {
+                        image.setTemplate(true);
+                        button.setImage(Some(&*image));
+                        button.setImagePosition(NSCellImagePosition::ImageLeft);
+                    }
+                    self.last_icon = symbol.to_string();
                 }
             }
         }
@@ -209,7 +239,7 @@ fn draw_card(app: &mut AppState) {
     NSBezierPath::fillRect(bounds);
 
     let online = app.state == Connectivity::Online;
-    let total = totals(&app.samples, &app.rates);
+    let total = app.total;
 
     let font_title = app.font_title.clone();
     let font_body = app.font_body.clone();
@@ -248,7 +278,8 @@ fn draw_card(app: &mut AppState) {
 
     // Graph. The series is copied into the app's scratch buffers, which keep
     // their capacity across draws.
-    app.history.series_into(&mut app.graph_rx, &mut app.graph_tx);
+    app.history
+        .series_into(&mut app.graph_rx, &mut app.graph_tx);
     let n = app.graph_rx.len();
     let gx = 16.0;
     let gy = 84.0;
@@ -293,13 +324,27 @@ fn draw_card(app: &mut AppState) {
             LinkKind::Vpn => "VPN",
             LinkKind::Other => "Other",
         };
-        let marker = if Some(&s.name) == primary.as_ref() { "● " } else { "  " };
+        let marker = if Some(&s.name) == primary.as_ref() {
+            "● "
+        } else {
+            "  "
+        };
         let label = format!("{}{} · {}", marker, s.name, kind);
         draw_string(&label, 16.0, y, &font_body, &NSColor::labelColor());
 
         let rate = app.rates.get(idx).copied().unwrap_or_default();
-        let text = format!("↓ {}  ↑ {}", format_rate(rate.rx, false), format_rate(rate.tx, false));
-        draw_string(&text, POPUP_W - 170.0, y, &font_small, &NSColor::secondaryLabelColor());
+        let text = format!(
+            "↓ {}  ↑ {}",
+            format_rate(rate.rx, false),
+            format_rate(rate.tx, false)
+        );
+        draw_string(
+            &text,
+            POPUP_W - 170.0,
+            y,
+            &font_small,
+            &NSColor::secondaryLabelColor(),
+        );
         y += 22.0;
         shown += 1;
     }
@@ -312,8 +357,6 @@ fn draw_card(app: &mut AppState) {
             &NSColor::secondaryLabelColor(),
         );
     }
-
-    let _ = NSGraphicsContext::currentContext();
 }
 
 // ---- target for actions --------------------------------------------------
@@ -409,7 +452,6 @@ pub fn run() {
     let status_bar = NSStatusBar::systemStatusBar();
     let item = status_bar.statusItemWithLength(-1.0);
     if let Some(button) = item.button(mtm) {
-        button.setTitle(&NSString::from_str(&state.panel_text()));
         unsafe {
             button.setTarget(Some(&target));
             button.setAction(Some(sel!(togglePopover:)));
@@ -429,6 +471,8 @@ pub fn run() {
     state.card = Some(card);
     state.controller = Some(controller);
     state.target = Some(target.clone());
+    // Paint the initial title and link-state icon before the app runs.
+    state.refresh();
 
     APP.with(|cell| *cell.borrow_mut() = Some(state));
 
@@ -449,15 +493,18 @@ pub fn run() {
     main_menu.addItem(&app_item);
     ns_app.setMainMenu(Some(&main_menu));
 
-    // 1-second timer on the main run loop.
+    // 1-second timer on the main run loop. Common modes keep it ticking while
+    // a menu or the popover is tracking events.
     let timer = unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+        let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
             1.0,
             &target,
             sel!(tick:),
             None,
             true,
-        )
+        );
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        timer
     };
     with_app(|app| app.timer = Some(timer));
 

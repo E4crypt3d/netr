@@ -11,12 +11,16 @@ import {
 const SYS_NET = '/sys/class/net';
 const PROC_NET_DEV = '/proc/net/dev';
 
+// One decoder reused for every file read: allocating a fresh TextDecoder per
+// sysfs read was needless work on every tick.
+const decoder = new TextDecoder();
+
 function readText(path) {
     try {
         const [ok, bytes] = GLib.file_get_contents(path);
         if (!ok)
             return null;
-        return new TextDecoder().decode(bytes).trim();
+        return decoder.decode(bytes).trim();
     } catch {
         return null;
     }

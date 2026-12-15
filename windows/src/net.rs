@@ -7,8 +7,8 @@
 
 use netr::core::{InterfaceSample, LinkKind};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2, IF_TYPE_ETHERNET_CSMACD,
-    IF_TYPE_IEEE80211, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+    FreeMibTable, GetIfTable2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP,
+    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{
     IfOperStatusUp, MediaConnectStateConnected, TUNNEL_TYPE_NONE,
@@ -90,7 +90,11 @@ fn classify(row: &MIB_IF_ROW2, name: &str, description: &str) -> LinkKind {
     if has("wi-fi") || has("wifi") || has("wireless") || has("wlan") {
         return LinkKind::Wifi;
     }
-    if has("vpn") || has("tunnel") || has("wireguard") || has("tap-") || has("tun")
+    if has("vpn")
+        || has("tunnel")
+        || has("wireguard")
+        || has("tap-")
+        || has("tun")
         || has("tailscale")
     {
         return LinkKind::Vpn;

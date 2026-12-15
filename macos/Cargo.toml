@@ -1,6 +1,6 @@
 [package]
 name = "netr-macos"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Netr for macOS: native menu bar network monitor in pure Rust"
 license = "MIT"
@@ -27,7 +27,7 @@ strip = true
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSGeometry",
-    "NSNotification", "NSProcessInfo", "NSString", "NSTimer", "NSURL",
+    "NSNotification", "NSProcessInfo", "NSString", "NSRunLoop", "NSTimer", "NSURL",
     "NSUserDefaults", "NSValue",
 ] }
 objc2-app-kit = { version = "0.3", features = [

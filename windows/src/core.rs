@@ -61,23 +61,13 @@ pub enum Connectivity {
 /// Counters reset when an interface goes away, so a negative delta clamps to
 /// zero instead of flashing a huge negative rate. Interfaces that are new in
 /// `cur` get zero, since there is nothing to subtract from.
-pub fn rates_between(prev: &[InterfaceSample], cur: &[InterfaceSample], elapsed_sec: f64) -> Vec<Rate> {
+pub fn rates_between(
+    prev: &[InterfaceSample],
+    cur: &[InterfaceSample],
+    elapsed_sec: f64,
+) -> Vec<Rate> {
     let mut out = Vec::with_capacity(cur.len());
-    if elapsed_sec <= 0.0 || elapsed_sec.is_nan() {
-        out.resize(cur.len(), Rate::default());
-        return out;
-    }
-    for c in cur {
-        let p = prev.iter().find(|p| p.name == c.name);
-        let rate = match p {
-            Some(p) => Rate {
-                rx: c.rx_bytes.saturating_sub(p.rx_bytes) as f64 / elapsed_sec,
-                tx: c.tx_bytes.saturating_sub(p.tx_bytes) as f64 / elapsed_sec,
-            },
-            None => Rate::default(),
-        };
-        out.push(rate);
-    }
+    rates_between_into(prev, cur, elapsed_sec, &mut out);
     out
 }
 
@@ -92,20 +82,42 @@ pub fn rates_between_into(
 ) {
     out.clear();
     out.reserve(cur.len());
-    if elapsed_sec <= 0.0 || elapsed_sec.is_nan() {
+    // NaN, infinities and non-positive intervals cannot produce a meaningful
+    // rate: emit zeros so the result stays index-aligned with `cur`.
+    if !elapsed_sec.is_finite() || elapsed_sec <= 0.0 {
         out.resize(cur.len(), Rate::default());
         return;
     }
+
+    let rate = |c: &InterfaceSample, p: &InterfaceSample| Rate {
+        rx: c.rx_bytes.saturating_sub(p.rx_bytes) as f64 / elapsed_sec,
+        tx: c.tx_bytes.saturating_sub(p.tx_bytes) as f64 / elapsed_sec,
+    };
+
+    // Both platform samplers hand us name-sorted slices. Merge them in one
+    // linear pass instead of scanning `prev` for every interface; fall back
+    // to the general path if a caller ever passes unsorted data.
+    let sorted = |v: &[InterfaceSample]| v.windows(2).all(|w| w[0].name <= w[1].name);
+    if sorted(prev) && sorted(cur) {
+        let mut pi = 0usize;
+        for c in cur {
+            while pi < prev.len() && prev[pi].name < c.name {
+                pi += 1;
+            }
+            if pi < prev.len() && prev[pi].name == c.name {
+                out.push(rate(c, &prev[pi]));
+            } else {
+                out.push(Rate::default());
+            }
+        }
+        return;
+    }
+
     for c in cur {
-        let p = prev.iter().find(|p| p.name == c.name);
-        let rate = match p {
-            Some(p) => Rate {
-                rx: c.rx_bytes.saturating_sub(p.rx_bytes) as f64 / elapsed_sec,
-                tx: c.tx_bytes.saturating_sub(p.tx_bytes) as f64 / elapsed_sec,
-            },
-            None => Rate::default(),
-        };
-        out.push(rate);
+        match prev.iter().find(|p| p.name == c.name) {
+            Some(p) => out.push(rate(c, p)),
+            None => out.push(Rate::default()),
+        }
     }
 }
 
@@ -127,7 +139,12 @@ pub fn totals(samples: &[InterfaceSample], rates: &[Rate]) -> Rate {
 /// then Ethernet, then anything else that is up.
 pub fn primary_interface(samples: &[InterfaceSample]) -> Option<&InterfaceSample> {
     let up = || samples.iter().filter(|s| s.up);
-    for kind in [LinkKind::Vpn, LinkKind::Wifi, LinkKind::Ethernet, LinkKind::Other] {
+    for kind in [
+        LinkKind::Vpn,
+        LinkKind::Wifi,
+        LinkKind::Ethernet,
+        LinkKind::Other,
+    ] {
         if let Some(found) = up().find(|s| s.kind == kind) {
             return Some(found);
         }
@@ -153,7 +170,18 @@ pub fn resolve_state(os_online: Option<bool>, samples: &[InterfaceSample]) -> Co
 
 /// Human-readable rate. Bytes or bits, 1024 vs 1000, one decimal under 100.
 pub fn format_rate(bytes_per_sec: f64, bits: bool) -> String {
-    let mut v = if bits { bytes_per_sec * 8.0 } else { bytes_per_sec };
+    // Rates are clamped at the source; guard the formatter as well so a
+    // non-finite value can never leak "NaN" or "inf" into the UI.
+    let bytes_per_sec = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        bytes_per_sec
+    } else {
+        0.0
+    };
+    let mut v = if bits {
+        bytes_per_sec * 8.0
+    } else {
+        bytes_per_sec
+    };
     let div = if bits { 1000.0 } else { 1024.0 };
     let units: &[&str] = if bits {
         &["bps", "Kbps", "Mbps", "Gbps"]
@@ -169,7 +197,18 @@ pub fn format_rate(bytes_per_sec: f64, bits: bool) -> String {
     format!("{:.decimals$} {}", v, units[i])
 }
 
-/// Human-readable byte count.
+/// Text for the always-visible panel/tray indicator. Mirrors the GNOME
+/// extension's `panelText`: an explicit "Offline" instead of a stale zero,
+/// otherwise download and upload rates separated by two spaces.
+pub fn panel_text(online: bool, rx: f64, tx: f64) -> String {
+    if !online {
+        "Offline".to_string()
+    } else {
+        format!("↓ {}  ↑ {}", format_rate(rx, false), format_rate(tx, false))
+    }
+}
+
+// Human-readable byte count.
 pub fn format_bytes(bytes: f64) -> String {
     let mut v = bytes;
     let units = ["B", "KB", "MB", "GB", "TB"];
@@ -249,9 +288,16 @@ impl History {
         self.count
     }
 
+    /// Highest sample in the buffer.
+    ///
+    /// The ring is filled from slot 0 and `head` only wraps once `count`
+    /// reaches `capacity`, so the occupied slots are always `0..count`; peak
+    /// is order-independent, which is why scanning that range is correct
+    /// after any number of wraps.
     pub fn peak(&self) -> f64 {
+        let n = self.count.min(self.capacity);
         let mut m = 0.0_f64;
-        for i in 0..self.count {
+        for i in 0..n {
             m = m.max(self.rx[i]).max(self.tx[i]);
         }
         m
@@ -283,7 +329,13 @@ mod tests {
         let prev = vec![sample("wlan0", LinkKind::Wifi, true, 1000, 2000)];
         let cur = vec![sample("wlan0", LinkKind::Wifi, true, 3000, 2500)];
         let r = rates_between(&prev, &cur, 2.0);
-        assert_eq!(r[0], Rate { rx: 1000.0, tx: 250.0 });
+        assert_eq!(
+            r[0],
+            Rate {
+                rx: 1000.0,
+                tx: 250.0
+            }
+        );
     }
 
     #[test]
@@ -321,7 +373,10 @@ mod tests {
         ];
         let rates = vec![
             Rate { rx: 10.0, tx: 5.0 },
-            Rate { rx: 999.0, tx: 999.0 },
+            Rate {
+                rx: 999.0,
+                tx: 999.0,
+            },
         ];
         assert_eq!(totals(&samples, &rates), Rate { rx: 10.0, tx: 5.0 });
     }
@@ -387,7 +442,13 @@ mod tests {
         let cur = vec![sample("wlan0", LinkKind::Wifi, true, 3000, 2500)];
         let mut out = Vec::with_capacity(8);
         rates_between_into(&prev, &cur, 2.0, &mut out);
-        assert_eq!(out, vec![Rate { rx: 1000.0, tx: 250.0 }]);
+        assert_eq!(
+            out,
+            vec![Rate {
+                rx: 1000.0,
+                tx: 250.0
+            }]
+        );
         let cap = out.capacity();
         // A second call reuses the same buffer, and a zero-elapsed call still
         // yields one zero rate per interface.
@@ -440,5 +501,76 @@ mod tests {
         assert_eq!(h.peak(), 8.0);
         h.clear();
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn history_peak_forgets_overwritten_values() {
+        let mut h = History::new(3);
+        h.push(1000.0, 1000.0);
+        h.push(1.0, 1.0);
+        h.push(2.0, 2.0);
+        h.push(3.0, 3.0);
+        assert_eq!(h.peak(), 3.0);
+    }
+
+    #[test]
+    fn non_finite_elapsed_yields_zero_rates() {
+        let prev = vec![sample("x", LinkKind::Ethernet, true, 0, 0)];
+        let cur = vec![sample("x", LinkKind::Ethernet, true, 100, 100)];
+        for elapsed in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+            let r = rates_between(&prev, &cur, elapsed);
+            assert_eq!(r, vec![Rate::default()], "elapsed={elapsed}");
+        }
+    }
+
+    #[test]
+    fn sorted_merge_matches_linear_lookup() {
+        let prev = vec![
+            sample("a", LinkKind::Ethernet, true, 100, 100),
+            sample("b", LinkKind::Wifi, true, 200, 200),
+            sample("d", LinkKind::Vpn, true, 400, 400),
+        ];
+        let cur = vec![
+            sample("a", LinkKind::Ethernet, true, 200, 150),
+            sample("c", LinkKind::Ethernet, true, 50, 50),
+            sample("d", LinkKind::Vpn, true, 500, 300),
+        ];
+        let sorted = rates_between(&prev, &cur, 1.0);
+        assert_eq!(sorted.len(), 3);
+        assert_eq!(
+            sorted[0],
+            Rate {
+                rx: 100.0,
+                tx: 50.0
+            }
+        );
+        assert_eq!(sorted[1], Rate::default());
+        assert_eq!(sorted[2], Rate { rx: 100.0, tx: 0.0 });
+
+        // Reverse order takes the unsorted fallback and must agree.
+        let prev_rev: Vec<_> = prev.into_iter().rev().collect();
+        let cur_rev: Vec<_> = cur.into_iter().rev().collect();
+        let unsorted = rates_between(&prev_rev, &cur_rev, 1.0);
+        assert_eq!(unsorted.len(), 3);
+        assert_eq!(unsorted[0], sorted[2]);
+        assert_eq!(unsorted[1], sorted[1]);
+        assert_eq!(unsorted[2], sorted[0]);
+    }
+
+    #[test]
+    fn panel_text_matches_gnome_format() {
+        assert_eq!(panel_text(false, 1000.0, 2000.0), "Offline");
+        assert_eq!(panel_text(true, 1024.0, 0.0), "↓ 1.0 KB/s  ↑ 0 B/s");
+        assert_eq!(
+            panel_text(true, 1.5 * 1024.0 * 1024.0, 2048.0),
+            "↓ 1.5 MB/s  ↑ 2.0 KB/s"
+        );
+    }
+
+    #[test]
+    fn format_rate_guards_non_finite_input() {
+        assert_eq!(format_rate(f64::NAN, false), "0 B/s");
+        assert_eq!(format_rate(f64::INFINITY, false), "0 B/s");
+        assert_eq!(format_rate(-10.0, false), "0 B/s");
     }
 }

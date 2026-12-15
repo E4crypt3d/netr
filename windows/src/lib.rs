@@ -5,3 +5,4 @@
 //! Windows dependency, so `cargo test --lib` runs on any platform.
 
 pub mod core;
+pub mod trayicon;
