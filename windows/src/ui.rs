@@ -27,7 +27,7 @@ use netr::core::{
     session_label, totals, Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
 };
 
-use crate::{identity, net, settings, startup, tray};
+use crate::{identity, net, settings, startup};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
@@ -47,22 +47,24 @@ use windows_sys::Win32::System::Registry::{
     REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindow, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, LoadImageW,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetDesktopWindow, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, HICON, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN,
-    SM_CYSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_REORDER, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 macro_rules! outln {
@@ -87,11 +89,6 @@ const BAR_CLASS: &str = "NetrBarWindow";
 /// silently hitting the single-instance mutex.
 const SHOW_POPUP_NAME: &str = "NetrShowPopup";
 const TIMER_REFRESH: usize = 1;
-/// The z-order watchdog runs faster than sampling: Explorer raises its taskbar
-/// islands at unpredictable moments, and a pill that spends a whole second
-/// behind them is a pill that looks gone.
-const TIMER_WATCHDOG: usize = 2;
-const WATCHDOG_MS: u32 = 200;
 /// One sample per second, matching the GNOME extension's default interval.
 const REFRESH_MS: u32 = 1_000;
 
@@ -1182,8 +1179,6 @@ struct App {
     hwnd: HWND,
     popup: HWND,
     bar: HWND,
-    /// Shared application icon, reused by the tray icon after restarts.
-    icon: HICON,
     samples: Vec<InterfaceSample>,
     prev: Vec<InterfaceSample>,
     rates: Vec<Rate>,
@@ -1641,6 +1636,32 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     unsafe { (*APP.0.get()).as_mut().map(f) }
 }
 
+/// Event hook: `EVENT_OBJECT_REORDER` is reported against the desktop window
+/// whenever top-level windows change z-order. Explorer's taskbar XAML islands
+/// climb above the pill on such a change; lifting it here makes it come back
+/// immediately, without polling for it.
+unsafe extern "system" fn zorder_changed(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_REORDER || hwnd != GetDesktopWindow() {
+        return;
+    }
+    with_app(|app| {
+        if !app.bar.is_null() && app.bar_shown {
+            ensure_above_taskbar(app.bar);
+        }
+        if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
+            ensure_above_taskbar(app.popup);
+        }
+    });
+}
+
 /// Put a Netr window back in front of Explorer when the taskbar has
 /// swallowed it.
 ///
@@ -1648,9 +1669,10 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 /// (`XamlExplorerHostIslandWindow_WASDK`, `TopLevelWindowForOverflowXamlIsland`,
 /// ...) that get raised independently of the taskbar window. They can end up
 /// above a `WS_EX_TOPMOST` popup, which leaves the pill invisible while
-/// `IsWindowVisible` still reports true — the indicator simply vanishes from
-/// the taskbar minutes after launch. Re-asserting topmost only when the
-/// taskbar is found above us avoids a permanent z-order fight with Explorer.
+/// `IsWindowVisible` still reports true — the indicator vanishes from the
+/// taskbar within seconds of launch, as reported in issue #1. Re-asserting
+/// topmost only when the taskbar is found above us avoids a permanent z-order
+/// fight with Explorer.
 fn ensure_above_taskbar(window: HWND) {
     // GW_HWNDPREV: the window immediately above `window` in z-order.
     const GW_HWNDPREV: u32 = 3;
@@ -1687,21 +1709,9 @@ fn ensure_above_taskbar(window: HWND) {
     }
 }
 
-/// Cheap z-order guard, run several times a second: nothing is sampled or
-/// drawn here, the windows are only lifted when Explorer has covered them.
-fn watchdog() {
-    with_app(|app| {
-        if !app.bar.is_null() && app.bar_shown {
-            ensure_above_taskbar(app.bar);
-        }
-        if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
-            ensure_above_taskbar(app.popup);
-        }
-    });
-}
-
-/// One timer tick: sample, refresh the taskbar indicator and repaint the
-/// popup if it is open.
+/// One timer tick: sample, refresh the taskbar indicator, lift it back above
+/// Explorer if the taskbar has covered it, and repaint the popup if it is
+/// open. The z-order check rides on this tick instead of a second timer.
 fn tick() {
     with_app(|app| {
         app.sample();
@@ -1709,6 +1719,7 @@ fn tick() {
         app.sync_bar_visibility();
         if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
             app.render_popup();
+            ensure_above_taskbar(app.popup);
         }
     });
 }
@@ -1744,38 +1755,17 @@ unsafe extern "system" fn app_wndproc(
 ) -> LRESULT {
     let created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if created != 0 && message == created {
-        // Explorer restarted: dock the indicator again on the new taskbar and
-        // put the notification-area icon back, which Explorer also dropped.
+        // Explorer restarted: dock the indicator again on the new taskbar.
         with_app(|app| {
             app.bar_shown = false;
             app.refresh_bar(true);
-            unsafe { tray::refresh(app.hwnd, app.icon) };
         });
         return 0;
     }
 
     match message {
-        tray::WM_TRAY => {
-            // Tray clicks arrive here with the mouse message in `lparam`.
-            match lparam as u32 {
-                WM_LBUTTONUP => open_popup(),
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    if let Some((owner, autostart)) = with_app(|app| (app.hwnd, app.autostart)) {
-                        if !owner.is_null() {
-                            show_menu(owner, autostart);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            0
-        }
         WM_TIMER if wparam == TIMER_REFRESH => {
             tick();
-            0
-        }
-        WM_TIMER if wparam == TIMER_WATCHDOG => {
-            watchdog();
             0
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -1787,7 +1777,6 @@ unsafe extern "system" fn app_wndproc(
             0
         }
         WM_DESTROY => {
-            with_app(|app| unsafe { tray::remove(app.hwnd) });
             PostQuitMessage(0);
             0
         }
@@ -1975,7 +1964,6 @@ fn synthetic_app(online: bool, render: Renderer) -> App {
         hwnd: null_mut(),
         popup: null_mut(),
         bar: null_mut(),
-        icon: null_mut(),
         samples,
         prev,
         rates,
@@ -2125,8 +2113,8 @@ pub fn run() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         // Claim the app identity before any window exists: the shell then
-        // groups the pill, the popup, the tray icon and any pinned shortcut
-        // under one AUMID instead of treating this as an anonymous exe.
+        // groups the pill, the popup and any pinned shortcut under one AUMID
+        // instead of treating this as an anonymous exe.
         identity::register();
         let show_popup = RegisterWindowMessageW(wide(SHOW_POPUP_NAME).as_ptr());
         SHOW_POPUP_MSG.store(show_popup, Ordering::Relaxed);
@@ -2152,22 +2140,6 @@ pub fn run() {
         // for the application windows as well as Explorer's file icon.
         #[allow(clippy::manual_dangling_ptr)]
         let app_icon = LoadIconW(hinstance, 1 as *const u16);
-        // The tray slot is 16 px, so ask the icon for its small variant rather
-        // than letting Windows downscale the 32 px window icon.
-        #[allow(clippy::manual_dangling_ptr)]
-        let small_icon = LoadImageW(
-            hinstance,
-            1 as *const u16,
-            IMAGE_ICON,
-            GetSystemMetrics(SM_CXSMICON),
-            GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR,
-        );
-        let tray_icon = if small_icon.is_null() {
-            app_icon
-        } else {
-            small_icon as HICON
-        };
 
         // Hidden message window owning the timer.
         let app_class = wide("NetrAppWindow");
@@ -2291,7 +2263,6 @@ pub fn run() {
             hwnd,
             popup,
             bar,
-            icon: tray_icon,
             samples: Vec::new(),
             prev: Vec::new(),
             rates: Vec::new(),
@@ -2314,10 +2285,6 @@ pub fn run() {
         app.refresh_bar(true);
         (*APP.0.get()) = Some(app);
 
-        // The tray icon is the durable entry point: closing the pill must not
-        // leave the app with no visible way back.
-        tray::add(hwnd, tray_icon);
-
         // If autostart is on, always refresh the Run entry to point at this
         // executable: after an update or move the new copy claims startup
         // without the user having to toggle it again.
@@ -2326,7 +2293,19 @@ pub fn run() {
         }
 
         SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
-        SetTimer(hwnd, TIMER_WATCHDOG, WATCHDOG_MS, None);
+
+        // Z-order changes are delivered to this thread's message loop, so a
+        // buried pill is lifted as soon as Explorer raises something above it
+        // rather than on the next sample tick.
+        let zorder_hook = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            null_mut(),
+            Some(zorder_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -2337,7 +2316,9 @@ pub fn run() {
         // Tear down: kill the timer and destroy the windows. Dropping App
         // releases the GDI surfaces and fonts.
         KillTimer(hwnd, TIMER_REFRESH);
-        KillTimer(hwnd, TIMER_WATCHDOG);
+        if !zorder_hook.is_null() {
+            UnhookWinEvent(zorder_hook);
+        }
         if !bar.is_null() {
             DestroyWindow(bar);
         }
