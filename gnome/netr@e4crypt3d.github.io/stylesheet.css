@@ -1,0 +1,156 @@
+/* Netr: top-bar and popup styles. Tuned for the dark shell; the
+ * `netr-light` class swaps the palette when the shell is light. */
+
+.netr-panel-box {
+    spacing: 5px;
+}
+
+.netr-panel-icon {
+    icon-size: 1.091em;
+}
+
+.netr-panel-label {
+    font-feature-settings: "tnum";
+    padding: 0 4px 0 0;
+}
+
+.netr-panel-label.netr-offline {
+    color: #ff7b72;
+    font-weight: bold;
+}
+
+.netr-panel-icon.netr-offline {
+    color: #ff7b72;
+}
+
+.netr-item {
+    padding: 2px 4px;
+}
+
+.netr-header-row {
+    spacing: 8px;
+}
+
+.netr-title {
+    font-weight: bold;
+}
+
+.netr-badge {
+    spacing: 6px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.netr-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background-color: #888888;
+}
+
+.netr-dot-online {
+    background-color: #57e389;
+}
+
+.netr-dot-offline {
+    background-color: #ff7b72;
+}
+
+.netr-badge-text {
+    font-size: 0.85em;
+}
+
+.netr-hero {
+    spacing: 4px;
+    padding: 4px 0 6px;
+}
+
+.netr-rates {
+    spacing: 16px;
+}
+
+.netr-caption {
+    font-size: 0.85em;
+    color: #b0b0b0;
+}
+
+.netr-value {
+    font-size: 1.5em;
+    font-weight: bold;
+    font-feature-settings: "tnum";
+}
+
+.netr-graph-box {
+    spacing: 4px;
+}
+
+.netr-graph {
+    height: 56px;
+}
+
+.netr-legend {
+    spacing: 12px;
+}
+
+.netr-legend-rx {
+    font-size: 0.8em;
+    color: #57e389;
+    font-feature-settings: "tnum";
+}
+
+.netr-legend-tx {
+    font-size: 0.8em;
+    color: #5c9ef9;
+    font-feature-settings: "tnum";
+}
+
+.netr-interfaces {
+    spacing: 4px;
+}
+
+.netr-iface-row {
+    spacing: 8px;
+}
+
+.netr-iface-name {
+    font-feature-settings: "tnum";
+}
+
+.netr-iface-kind {
+    font-size: 0.85em;
+    color: #b0b0b0;
+}
+
+.netr-iface-rate {
+    font-size: 0.85em;
+    font-feature-settings: "tnum";
+}
+
+.netr-iface-down {
+    opacity: 0.5;
+}
+
+/* ---- light shell ---- */
+
+.netr-light .netr-caption,
+.netr-light .netr-iface-kind {
+    color: #5a5a5a;
+}
+
+.netr-light .netr-badge {
+    background-color: rgba(0, 0, 0, 0.06);
+}
+
+.netr-light .netr-legend-rx {
+    color: #1a7f37;
+}
+
+.netr-light .netr-legend-tx {
+    color: #1f6feb;
+}
+
+.netr-light .netr-panel-label.netr-offline,
+.netr-light .netr-panel-icon.netr-offline {
+    color: #cf222e;
+}

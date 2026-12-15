@@ -1,0 +1,8 @@
+{
+  "uuid": "netr@e4crypt3d.github.io",
+  "name": "Netr",
+  "description": "Per-interface network speed in the top bar, with a popup showing live rates, a traffic graph, link type and an honest offline state.\n\nShows download and upload rates for every active interface, detects Wi-Fi, Ethernet and VPN links, and says Offline when nothing can leave the machine instead of showing a stale zero.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "settings-schema": "org.gnome.shell.extensions.netr",
+  "url": "https://github.com/E4crypt3d/netr"
+}

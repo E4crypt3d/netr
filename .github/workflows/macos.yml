@@ -1,0 +1,61 @@
+name: macOS
+
+# Builds and tests the macOS menu bar app on Apple's runner for pull requests
+# and manual runs. Releases are assembled by release.yml, which builds the same
+# binaries in its own macOS job and attaches them to the GitHub release.
+
+on:
+  pull_request:
+    paths:
+      - macos/**
+      - .github/workflows/macos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7.0.1
+
+      - name: Add Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: macOS tests
+        run: cargo test --locked --lib --manifest-path macos/Cargo.toml
+
+      - name: Build Apple Silicon
+        run: cargo build --release --locked --manifest-path macos/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Build Intel
+        run: cargo build --release --locked --manifest-path macos/Cargo.toml --target x86_64-apple-darwin
+
+      - name: Make and verify the universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp macos/target/aarch64-apple-darwin/release/netr dist/netr-macos-arm64
+          cp macos/target/x86_64-apple-darwin/release/netr dist/netr-macos-x86_64
+          chmod +x dist/netr-macos-arm64 dist/netr-macos-x86_64
+          lipo -create -output dist/netr-macos-universal dist/netr-macos-arm64 dist/netr-macos-x86_64
+          chmod +x dist/netr-macos-universal
+          lipo -info dist/netr-macos-universal | grep -q "x86_64"
+          lipo -info dist/netr-macos-universal | grep -q "arm64"
+          cd dist
+          zip -9 -q netr-macos.zip netr-macos-universal netr-macos-arm64 netr-macos-x86_64
+          ls -lh
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: netr-macos
+          path: dist/
+          if-no-files-found: error
