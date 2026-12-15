@@ -100,8 +100,9 @@ distributions).
 
 Netr appears on the taskbar as a GNOME-style pill with a link-state icon and
 the live rates, so you can read the speed without clicking, and it never opens
-a console window. Left-click the indicator for the popup, right-click for
-**Start with Windows** or **Exit**.
+a console window. Left-click the indicator for the popup, which has a
+**Start with Windows** switch; right-click for **Start with Windows** or
+**Exit** as well.
 
 > **SmartScreen warning?** The binary is unsigned, so Windows may show a
 > warning. Choose **More info**, then **Run anyway**.
@@ -154,7 +155,10 @@ All artifacts are attached to every release:
   or VPN), its link state and its current rates.
 - Every popup has the same three switches as the GNOME extension: **Show rates
   in bits per second**, **Show rates in the panel**, and **List down
-  interfaces**. Windows and macOS remember these settings between runs.
+  interfaces**. Windows adds a fourth switch, **Start with Windows**, which
+  writes or removes the per-user startup entry and refreshes it to the current
+  executable after an update. Windows and macOS remember these settings
+  between runs.
 - **Windows:** left-click the taskbar indicator to toggle the popup, right-click
   for the menu.
 - **macOS:** click the menu bar item to toggle the popover, right-click for

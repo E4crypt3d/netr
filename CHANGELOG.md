@@ -2,6 +2,41 @@
 
 Everything that changed in Netr, newest first.
 
+## 0.3.1 - 15 December 2026
+
+### Changed
+
+- **Windows UI redrawn at high quality.** The taskbar pill and popup are now
+  per-pixel-alpha layered windows with anti-aliased rounded corners (no dark
+  corner boxes), a soft drop shadow on the popup, ClearType text, a smoothed
+  2x traffic graph, anti-aliased switches, dots and link-state icons, and full
+  DPI scaling. Shapes are rasterised by a small pure-Rust canvas; the static
+  shadow/card background is cached once per scale so a repaint copies the base
+  and only redraws the dynamic parts.
+
+### Fixed
+
+- Windows no longer lists Windows' auto-created pseudo-adapters (Wi-Fi Direct
+  and hosted-network "Local Area Connection*" virtual adapters, WAN miniports,
+  debug/loopback adapters, filter interfaces and Teredo/ISATAP/6to4 tunnels),
+  and an interface only counts as up when it actually has carrier and is not
+  paused/unauthenticated/low-power, so the interface list no longer fills up
+  with phantom connections when "List down interfaces" is off.
+- The taskbar indicator now updates its link-state icon when the active path
+  changes between Wi-Fi, Ethernet, VPN and offline even if the rates did not
+  change; more VPN adapter names are recognised as VPN links.
+- **Start with Windows** is now a switch in the popup as well as the
+  right-click menu; the context menu commands are handled by the window
+  procedure so they actually run (including during the menu's modal loop).
+  Turning it off deletes the `HKCU\...\Run` value and clears any
+  `StartupApproved` state, and launching an updated copy rewrites the startup
+  entry to the new executable automatically.
+- Fixed the taskbar indicator vanishing while Netr keeps running in the
+  background: the fragile taskbar/screen rectangle visibility check was
+  removed, so the pill is only hidden if Explorer's taskbar window itself is
+  hidden. The popup now hides via a posted message instead of synchronously
+  inside `WM_ACTIVATE` and activates normally on click.
+
 ## 0.3.0 - 15 December 2026
 
 ### New

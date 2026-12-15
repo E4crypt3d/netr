@@ -4,8 +4,14 @@
 //! taskbar: a rounded pill with the link-state icon and live rates (or just
 //! the icon when panel rates are hidden). Clicking it toggles the GNOME-like
 //! popup card anchored above the indicator. One hidden message window owns
-//! the 1-second timer; everything is painted with GDI, with no WebView or
-//! third-party UI crate.
+//! the 1-second timer.
+//!
+//! Both surfaces are per-pixel-alpha layered windows rendered into a reusable
+//! 32-bit DIB: shapes are rasterised with 4x4 supersampling (see
+//! `netr::canvas`) and text uses GDI ClearType, so corners, the graph, the
+//! switches and glyphs stay smooth at every DPI scale. A full card repaint
+//! allocates nothing once the scale is known, and the card only repaints while
+//! it is visible.
 
 #![cfg(windows)]
 
@@ -15,6 +21,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use netr::canvas::{ink, rounded_coverage, seal, Canvas, Ink, RectF};
 use netr::core::{
     format_rate, panel_text_with, primary_interface, rates_between_into, resolve_state,
     session_label, totals, Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
@@ -27,13 +34,13 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetStockObject,
-    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polyline, ReleaseDC, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HBRUSH, HDC,
-    HFONT, HGDIOBJ, HPEN, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    GetStockObject, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
 };
+use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
@@ -41,19 +48,20 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
-    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
-    WA_INACTIVE, WM_ACTIVATE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    IDC_ARROW, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 macro_rules! outln {
@@ -76,15 +84,18 @@ const TIMER_REFRESH: usize = 1;
 /// One sample per second, matching the GNOME extension's default interval.
 const REFRESH_MS: u32 = 1_000;
 
-// Taskbar indicator geometry.
+// Taskbar indicator geometry, in logical pixels at 96 DPI.
 const BAR_H: i32 = 32;
 const BAR_PAD_X: i32 = 12;
 const BAR_ICON: i32 = 16;
 const BAR_GAP: i32 = 6;
+/// Widest pill surface kept allocated; actual pills are narrower and share it.
+const BAR_MAX_W: i32 = 360;
 
-// Popup layout shared by painting and mouse hit-testing.
+// Popup layout shared by painting and hit-testing, in logical pixels.
 const POPUP_W: i32 = 360;
-const POPUP_H: i32 = 484;
+const POPUP_H: i32 = 512;
+const POPUP_RADIUS: i32 = 14;
 const PAD: i32 = 16;
 const COL2: i32 = 188;
 const GRAPH_TOP: i32 = 120;
@@ -95,34 +106,44 @@ const IFC_MAX: usize = 6;
 const SEP_Y: i32 = 378;
 const TOGGLE_TOP: i32 = 388;
 const TOGGLE_H: i32 = 28;
-const TOGGLE_LABELS: [&str; 3] = [
+// Room for the soft drop shadow around the card, like the GNOME popup.
+const SHADOW_MARGIN_X: i32 = 22;
+const SHADOW_MARGIN_TOP: i32 = 16;
+const SHADOW_MARGIN_BOTTOM: i32 = 28;
+const SHADOW_BLUR: i32 = 18;
+const SHADOW_ALPHA: f32 = 0.46;
+const TOGGLE_LABELS: [&str; 4] = [
     "Show rates in bits per second",
     "Show rates in the panel",
     "List down interfaces",
+    "Start with Windows",
 ];
+const WM_APP_HIDE: u32 = WM_APP + 1;
 
 const ID_AUTOSTART: usize = 1001;
 const ID_EXIT: usize = 1002;
 
-// Palette (dark, matching the GNOME extension).
-const BG: COLORREF = 0x00202020; // BGR
-const FG: COLORREF = 0x00F0F0F0;
-const MUTED: COLORREF = 0x00A0A0A0;
-const GREEN: COLORREF = 0x0089E357;
-const BLUE: COLORREF = 0x00F99E5C;
-const RED: COLORREF = 0x00727BFF;
-const SEP: COLORREF = 0x003A3A3A;
-const SWITCH_ON: COLORREF = 0x00E48435; // #3584E4
-const SWITCH_OFF: COLORREF = 0x005A5A5A;
-const KNOB: COLORREF = 0x00FFFFFF;
+// Dark popup palette (matches the GNOME extension).
+const C_CARD: Ink = ink(32, 32, 32);
+const C_TITLE: Ink = ink(240, 240, 240);
+const C_MUTED: Ink = ink(160, 160, 160);
+const C_GREEN: Ink = ink(87, 227, 137);
+const C_BLUE: Ink = ink(92, 158, 249);
+const C_RED: Ink = ink(255, 123, 114);
+const C_BORDER: Ink = ink(255, 255, 255).alpha(0.10);
+const C_BADGE: Ink = ink(255, 255, 255).alpha(0.08);
+const C_SWITCH_ON: Ink = ink(53, 132, 228);
+const C_SWITCH_OFF: Ink = ink(255, 255, 255).alpha(0.16);
+const C_KNOB: Ink = ink(246, 245, 244);
+const C_SHADE: Ink = ink(0, 0, 0);
 
-// Light taskbar palette.
-const FG_LIGHT: COLORREF = 0x001F1F1F;
-const RED_LIGHT: COLORREF = 0x002E22CF; // #CF222E
-const BAR_BG_DARK: COLORREF = 0x002B2B2B;
-const BAR_BG_LIGHT: COLORREF = 0x00E4E4E4;
-const BAR_BORDER_DARK: COLORREF = 0x00484848;
-const BAR_BORDER_LIGHT: COLORREF = 0x00C4C4C4;
+// Taskbar pill palettes.
+const C_BAR_DARK: Ink = ink(43, 43, 43);
+const C_BAR_LIGHT: Ink = ink(228, 228, 228);
+const C_BAR_BORDER_DARK: Ink = ink(72, 72, 72);
+const C_BAR_BORDER_LIGHT: Ink = ink(196, 196, 196);
+const C_FG_LIGHT: Ink = ink(31, 31, 31);
+const C_RED_LIGHT: Ink = ink(207, 34, 46);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkIcon {
@@ -130,6 +151,17 @@ enum LinkIcon {
     Ethernet,
     Vpn,
     Offline,
+}
+
+impl LinkIcon {
+    fn id(self) -> u8 {
+        match self {
+            LinkIcon::Wifi => 0,
+            LinkIcon::Ethernet => 1,
+            LinkIcon::Vpn => 2,
+            LinkIcon::Offline => 3,
+        }
+    }
 }
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -173,9 +205,969 @@ fn taskbar_is_light() -> bool {
     }
 }
 
+// ---- reusable drawing surfaces -------------------------------------------
+
+/// One memory DC plus a 32-bit top-down DIB, reused across repaints.
+struct Surface {
+    hdc: HDC,
+    bitmap: HBITMAP,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+    previous: HGDIOBJ,
+    mask: Vec<u8>,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self {
+            hdc: null_mut(),
+            bitmap: null_mut(),
+            bits: null_mut(),
+            width: 0,
+            height: 0,
+            previous: null_mut(),
+            mask: Vec::new(),
+        }
+    }
+}
+
+impl Surface {
+    unsafe fn fit(&mut self, width: i32, height: i32) -> bool {
+        if !self.hdc.is_null() && self.width == width && self.height == height {
+            return true;
+        }
+        self.release();
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return false;
+        }
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let bitmap = CreateDIBSection(screen, &info, 0, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap as HGDIOBJ);
+            }
+            ReleaseDC(null_mut(), screen);
+            return false;
+        }
+        let hdc = CreateCompatibleDC(screen);
+        ReleaseDC(null_mut(), screen);
+        if hdc.is_null() {
+            DeleteObject(bitmap as HGDIOBJ);
+            return false;
+        }
+        self.previous = SelectObject(hdc, bitmap as HGDIOBJ);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        self.hdc = hdc;
+        self.bitmap = bitmap;
+        self.bits = bits as *mut u8;
+        self.width = width;
+        self.height = height;
+        self.mask = vec![0u8; (width * height) as usize];
+        true
+    }
+
+    unsafe fn release(&mut self) {
+        if !self.hdc.is_null() {
+            // Deselect our bitmap/fonts before deleting them: DeleteObject
+            // silently fails on a handle still selected into a DC.
+            SelectObject(self.hdc, GetStockObject(DEFAULT_GUI_FONT) as HGDIOBJ);
+            if !self.previous.is_null() {
+                SelectObject(self.hdc, self.previous);
+            }
+            DeleteDC(self.hdc);
+            self.hdc = null_mut();
+        }
+        if !self.bitmap.is_null() {
+            DeleteObject(self.bitmap as HGDIOBJ);
+            self.bitmap = null_mut();
+        }
+        self.bits = null_mut();
+        self.width = 0;
+        self.height = 0;
+        self.previous = null_mut();
+        self.mask.clear();
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe { self.release() };
+    }
+}
+
+struct Fonts {
+    title: HFONT,
+    value: HFONT,
+    body: HFONT,
+    small: HFONT,
+    panel: HFONT,
+}
+
+/// A Segoe UI face at a logical size, in device pixels once `scale` is
+/// applied. Negative height means character height (not cell height), which
+/// keeps the layout stable across fractional DPI scales; ClearType keeps text
+/// as sharp as the rest of Windows.
+fn make_font(size: f32, weight: u32) -> HFONT {
+    let name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    unsafe {
+        CreateFontW(
+            -(size.max(1.0).round() as i32),
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            name.as_ptr(),
+        )
+    }
+}
+
+impl Fonts {
+    unsafe fn new(scale: f32) -> Self {
+        Self {
+            title: make_font(16.0 * scale, FW_SEMIBOLD),
+            value: make_font(21.0 * scale, FW_SEMIBOLD),
+            body: make_font(13.0 * scale, 400),
+            small: make_font(11.5 * scale, 400),
+            panel: make_font(13.0 * scale, FW_SEMIBOLD),
+        }
+    }
+
+    unsafe fn destroy(&self) {
+        for font in [self.title, self.value, self.body, self.small, self.panel] {
+            if !font.is_null() {
+                DeleteObject(font as HGDIOBJ);
+            }
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        unsafe { self.destroy() };
+    }
+}
+
+fn colorref(color: Ink) -> COLORREF {
+    let [r, g, b] = color.rgb;
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+unsafe fn measure_text(dc: HDC, font: HFONT, text: &str) -> i32 {
+    let old = SelectObject(dc, font as HGDIOBJ);
+    let w = wide(text);
+    let mut size = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut size);
+    SelectObject(dc, old);
+    size.cx
+}
+
+unsafe fn draw_text(dc: HDC, font: HFONT, color: Ink, text: &str, mut rect: RECT, align: u32) {
+    let old = SelectObject(dc, font as HGDIOBJ);
+    SetTextColor(dc, colorref(color));
+    let w = wide(text);
+    DrawTextW(
+        dc,
+        w.as_ptr(),
+        -1,
+        &mut rect,
+        align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    SelectObject(dc, old);
+}
+
+/// A rectangle given in logical popup coordinates, converted to bitmap pixels.
+fn lrect(ox: i32, oy: i32, scale: f32, x: f32, y: f32, w: f32, h: f32) -> RECT {
+    RECT {
+        left: ox + (x * scale).round() as i32,
+        top: oy + (y * scale).round() as i32,
+        right: ox + ((x + w) * scale).round() as i32,
+        bottom: oy + ((y + h) * scale).round() as i32,
+    }
+}
+
+/// Draw the 16x16 link-state glyph with anti-aliased vector primitives.
+fn draw_link_icon(canvas: &mut Canvas, icon: LinkIcon, x: f32, y: f32, scale: f32, color: Ink) {
+    let stroke = (1.7 * scale).max(1.2);
+    let p = |lx: f32, ly: f32| (x + lx * scale, y + ly * scale);
+    match icon {
+        LinkIcon::Wifi => {
+            for radius in [7.0f32, 4.0] {
+                let mut pts = [(0.0f32, 0.0f32); 11];
+                for (i, pt) in pts.iter_mut().enumerate() {
+                    let angle = (-140.0 + 100.0 * (i as f32 / 10.0)).to_radians();
+                    *pt = p(8.0 + radius * angle.cos(), 13.0 + radius * angle.sin());
+                }
+                canvas.polyline(&pts, stroke, color);
+            }
+            let (cx, cy) = p(8.0, 13.4);
+            canvas.fill_circle(cx, cy, 1.5 * scale, color);
+        }
+        LinkIcon::Ethernet => {
+            let (rx, ry) = p(2.0, 3.0);
+            canvas.stroke_round_rect(
+                RectF::new(rx, ry, 12.0 * scale, 8.0 * scale),
+                1.5 * scale,
+                stroke,
+                color,
+            );
+            let (x0, y0) = p(8.0, 11.0);
+            let (x1, y1) = p(8.0, 13.6);
+            canvas.line(x0, y0, x1, y1, stroke, color);
+            let (x0, y0) = p(5.0, 14.2);
+            let (x1, y1) = p(11.0, 14.2);
+            canvas.line(x0, y0, x1, y1, stroke, color);
+        }
+        LinkIcon::Vpn => {
+            let (rx, ry) = p(4.0, 8.0);
+            canvas.stroke_round_rect(
+                RectF::new(rx, ry, 8.0 * scale, 6.0 * scale),
+                1.5 * scale,
+                stroke,
+                color,
+            );
+            let mut pts = [(0.0f32, 0.0f32); 9];
+            for (i, pt) in pts.iter_mut().enumerate() {
+                let angle = (180.0 + 180.0 * (i as f32 / 8.0)).to_radians();
+                *pt = p(8.0 + 2.6 * angle.cos(), 8.0 + 2.6 * angle.sin());
+            }
+            canvas.polyline(&pts, stroke, color);
+        }
+        LinkIcon::Offline => {
+            let (cx, cy) = p(8.0, 8.0);
+            canvas.stroke_circle(cx, cy, 5.2 * scale, stroke, color);
+            let (x0, y0) = p(4.8, 4.8);
+            let (x1, y1) = p(11.2, 11.2);
+            canvas.line(x0, y0, x1, y1, stroke, color);
+        }
+    }
+}
+
+/// Everything the popup card needs for one frame, borrowed from `App`.
+struct PopupView<'a> {
+    online: bool,
+    total: Rate,
+    samples: &'a [InterfaceSample],
+    rates: &'a [Rate],
+    history: &'a History,
+    settings: Settings,
+    autostart: bool,
+    graph_rx: &'a mut Vec<f64>,
+    graph_tx: &'a mut Vec<f64>,
+}
+
+/// All GDI resources and scratch buffers for the two layered surfaces.
+struct Renderer {
+    scale: f32,
+    fonts: Fonts,
+    popup_surface: Surface,
+    bar_surface: Surface,
+    bar_h: i32,
+    card_w: i32,
+    card_h: i32,
+    margin_x: i32,
+    margin_top: i32,
+    margin_bottom: i32,
+    /// Static sealed background (shadow, card body, border) reused each frame.
+    base: Vec<u8>,
+    /// Clickable switch rows in popup client coordinates.
+    hits: Vec<(usize, RECT)>,
+}
+
+impl Renderer {
+    unsafe fn new(scale: f32) -> Option<Self> {
+        let scale = scale.clamp(0.75, 4.0);
+        let fonts = Fonts::new(scale);
+        let card_w = (POPUP_W as f32 * scale).round() as i32;
+        let card_h = (POPUP_H as f32 * scale).round() as i32;
+        let margin_x = (SHADOW_MARGIN_X as f32 * scale).round() as i32;
+        let margin_top = (SHADOW_MARGIN_TOP as f32 * scale).round() as i32;
+        let margin_bottom = (SHADOW_MARGIN_BOTTOM as f32 * scale).round() as i32;
+        let bar_h = (BAR_H as f32 * scale).round().max(8.0) as i32;
+        let popup_w = card_w + margin_x * 2;
+        let popup_h = card_h + margin_top + margin_bottom;
+        let mut popup_surface = Surface::default();
+        if !popup_surface.fit(popup_w, popup_h) {
+            return None;
+        }
+        let mut bar_surface = Surface::default();
+        if !bar_surface.fit((BAR_MAX_W as f32 * scale).round() as i32, bar_h) {
+            return None;
+        }
+        let mut renderer = Self {
+            scale,
+            fonts,
+            popup_surface,
+            bar_surface,
+            bar_h,
+            card_w,
+            card_h,
+            margin_x,
+            margin_top,
+            margin_bottom,
+            base: Vec::new(),
+            hits: Vec::new(),
+        };
+        renderer.build_popup_base();
+        Some(renderer)
+    }
+
+    /// Paint the static popup background once: soft shadow, rounded card body,
+    /// hairline border and its coverage mask, then seal it for the layered
+    /// window. Each frame starts from a copy of this buffer instead of
+    /// re-evaluating the shadow and rounded-corner distance fields.
+    unsafe fn build_popup_base(&mut self) {
+        let surf_w = self.popup_surface.width;
+        let surf_h = self.popup_surface.height;
+        let ox = self.margin_x;
+        let oy = self.margin_top;
+        let card_w = self.card_w;
+        let card_h = self.card_h;
+        let bits_len = (surf_w * surf_h * 4) as usize;
+        if bits_len == 0 || self.popup_surface.bits.is_null() {
+            self.base.clear();
+            return;
+        }
+        let scale = self.scale;
+        let card = RectF::new(0.0, 0.0, card_w as f32, card_h as f32);
+        let radius = (POPUP_RADIUS as f32 * scale).round();
+        let sf = |v: f32| v * scale;
+        {
+            let bits = std::slice::from_raw_parts_mut(self.popup_surface.bits, bits_len);
+            let mut canvas = Canvas::new(bits, surf_w, surf_h, ox, oy);
+            canvas.shadow(
+                RectF::new(-sf(2.0), sf(3.0), card_w as f32 + sf(4.0), card_h as f32),
+                radius,
+                sf(SHADOW_BLUR as f32),
+                C_SHADE,
+                SHADOW_ALPHA,
+                card,
+            );
+            let mask = &mut self.popup_surface.mask;
+            mask.fill(0);
+            let iy0 = (radius.ceil() as i32).clamp(0, card_h);
+            let iy1 = (card_h - radius.ceil() as i32).clamp(0, card_h);
+            if card_w > 0 && iy1 > iy0 {
+                canvas.fill_solid(0, iy0, card_w, iy1 - iy0, C_CARD.rgb);
+                for y in iy0..iy1 {
+                    let row = ((y + oy) * surf_w + ox) as usize;
+                    mask[row..row + card_w as usize].fill(255);
+                }
+            }
+            for y in 0..card_h {
+                if y >= iy0 && y < iy1 {
+                    continue;
+                }
+                for x in 0..card_w {
+                    let coverage = rounded_coverage(x as f32, y as f32, card, radius);
+                    if coverage > 0.0 {
+                        let idx = ((y + oy) * surf_w + x + ox) as usize;
+                        mask[idx] = (coverage * 255.0).round() as u8;
+                        canvas.blend(x, y, C_CARD.alpha(coverage));
+                    }
+                }
+            }
+            canvas.stroke_round_rect(card, radius, sf(1.0).max(1.0), C_BORDER);
+        }
+        {
+            let bits = std::slice::from_raw_parts_mut(self.popup_surface.bits, bits_len);
+            seal(bits, &self.popup_surface.mask);
+            self.base.clear();
+            self.base.extend_from_slice(bits);
+        }
+    }
+
+    /// Rebuild fonts and bitmaps for a new DPI scale, keeping the old set
+    /// alive if the replacement cannot be created.
+    fn set_scale(&mut self, scale: f32) -> bool {
+        let scale = scale.clamp(0.75, 4.0);
+        if (self.scale - scale).abs() < 0.001 {
+            return true;
+        }
+        unsafe {
+            let fonts = Fonts::new(scale);
+            let card_w = (POPUP_W as f32 * scale).round() as i32;
+            let card_h = (POPUP_H as f32 * scale).round() as i32;
+            let margin_x = (SHADOW_MARGIN_X as f32 * scale).round() as i32;
+            let margin_top = (SHADOW_MARGIN_TOP as f32 * scale).round() as i32;
+            let margin_bottom = (SHADOW_MARGIN_BOTTOM as f32 * scale).round() as i32;
+            let bar_h = (BAR_H as f32 * scale).round().max(8.0) as i32;
+            let mut popup_surface = Surface::default();
+            if !popup_surface.fit(card_w + margin_x * 2, card_h + margin_top + margin_bottom) {
+                return false;
+            }
+            let mut bar_surface = Surface::default();
+            if !bar_surface.fit((BAR_MAX_W as f32 * scale).round() as i32, bar_h) {
+                return false;
+            }
+            self.scale = scale;
+            self.fonts = fonts;
+            self.popup_surface = popup_surface;
+            self.bar_surface = bar_surface;
+            self.bar_h = bar_h;
+            self.card_w = card_w;
+            self.card_h = card_h;
+            self.margin_x = margin_x;
+            self.margin_top = margin_top;
+            self.margin_bottom = margin_bottom;
+            self.hits.clear();
+            self.build_popup_base();
+            true
+        }
+    }
+
+    /// Render the taskbar pill. Returns its device width and height.
+    unsafe fn render_bar(
+        &mut self,
+        text: &str,
+        icon: LinkIcon,
+        online: bool,
+        light: bool,
+    ) -> Option<(i32, i32)> {
+        let scale = self.scale;
+        let h = self.bar_h;
+        let surf_w = self.bar_surface.width;
+        let hdc = self.bar_surface.hdc;
+        if hdc.is_null() || self.bar_surface.bits.is_null() || surf_w <= 0 || h <= 0 {
+            return None;
+        }
+        let pad_x = (BAR_PAD_X as f32 * scale).round() as i32;
+        let icon_sz = (BAR_ICON as f32 * scale).round() as i32;
+        let gap = (BAR_GAP as f32 * scale).round() as i32;
+        let tw = if text.is_empty() {
+            0
+        } else {
+            measure_text(hdc, self.fonts.panel, text)
+        };
+        let width = (pad_x * 2 + icon_sz + if text.is_empty() { 0 } else { gap + tw })
+            .max(h)
+            .min(surf_w);
+        let (bg, border, fg) = if light {
+            (
+                C_BAR_LIGHT,
+                C_BAR_BORDER_LIGHT,
+                if online { C_FG_LIGHT } else { C_RED_LIGHT },
+            )
+        } else {
+            (
+                C_BAR_DARK,
+                C_BAR_BORDER_DARK,
+                if online { C_TITLE } else { C_RED },
+            )
+        };
+        let radius = h as f32 / 2.0;
+        let pill = RectF::new(0.0, 0.0, width as f32, h as f32);
+        let icon_x = pad_x as f32;
+        let icon_y = (h - icon_sz) as f32 / 2.0;
+        let bits_len = (surf_w * h * 4) as usize;
+
+        {
+            let bits = std::slice::from_raw_parts_mut(self.bar_surface.bits, bits_len);
+            let mut canvas = Canvas::new(bits, surf_w, h, 0, 0);
+            canvas.fill_round_rect(pill, radius, bg);
+            canvas.stroke_round_rect(pill, radius, (1.0 * scale).max(1.0), border);
+            draw_link_icon(&mut canvas, icon, icon_x, icon_y, scale, fg);
+        }
+
+        self.bar_surface.mask.fill(0);
+        {
+            let mask = &mut self.bar_surface.mask;
+            for y in 0..h {
+                for x in 0..width {
+                    let coverage = rounded_coverage(x as f32, y as f32, pill, radius);
+                    mask[(y * surf_w + x) as usize] = (coverage * 255.0).round() as u8;
+                }
+            }
+        }
+
+        if !text.is_empty() {
+            let rect = RECT {
+                left: pad_x + icon_sz + gap,
+                top: 0,
+                right: width - pad_x,
+                bottom: h,
+            };
+            draw_text(hdc, self.fonts.panel, fg, text, rect, DT_LEFT);
+        }
+
+        {
+            let bits = std::slice::from_raw_parts_mut(self.bar_surface.bits, bits_len);
+            seal(bits, &self.bar_surface.mask);
+        }
+        Some((width, h))
+    }
+
+    /// Paint the popup card into the layered surface, draw its text and seal
+    /// the pixels for `UpdateLayeredWindow`.
+    unsafe fn paint_popup(&mut self, view: &mut PopupView) -> bool {
+        let online = view.online;
+        let total = view.total;
+        let samples = view.samples;
+        let rates = view.rates;
+        let history = view.history;
+        let settings = view.settings;
+        let autostart = view.autostart;
+        let graph_rx: &mut Vec<f64> = &mut *view.graph_rx;
+        let graph_tx: &mut Vec<f64> = &mut *view.graph_tx;
+        let scale = self.scale;
+        let hdc = self.popup_surface.hdc;
+        if hdc.is_null() || self.popup_surface.bits.is_null() {
+            return false;
+        }
+        let surf_w = self.popup_surface.width;
+        let surf_h = self.popup_surface.height;
+        let ox = self.margin_x;
+        let oy = self.margin_top;
+        let bits_len = (surf_w * surf_h * 4) as usize;
+        let s = |v: i32| (v as f32 * scale).round() as i32;
+        let sf = |v: f32| v * scale;
+
+        // Badge width depends on the measured state label, so measure first.
+        let state_text = if online { "Online" } else { "Offline" };
+        let badge_tw = measure_text(hdc, self.fonts.body, state_text);
+        let badge_pad_x = sf(8.0);
+        let badge_h = sf(22.0);
+        let dot_r = sf(4.0);
+        let badge_gap = sf(6.0);
+        let badge_w = badge_pad_x * 2.0 + dot_r * 2.0 + badge_gap + badge_tw as f32;
+        let badge_x = sf(POPUP_W as f32) - sf(PAD as f32) - badge_w;
+        let badge_y = sf(25.0) - badge_h / 2.0;
+        let badge = RectF::new(badge_x, badge_y, badge_w, badge_h);
+
+        let flags = [
+            settings.use_bits,
+            settings.show_panel_rates,
+            settings.show_inactive,
+            autostart,
+        ];
+        self.hits.clear();
+        for (i, _) in TOGGLE_LABELS.iter().enumerate() {
+            let top = s(TOGGLE_TOP + i as i32 * TOGGLE_H);
+            let bottom = s(TOGGLE_TOP + (i as i32 + 1) * TOGGLE_H);
+            self.hits.push((
+                i,
+                RECT {
+                    left: ox + s(PAD),
+                    top: oy + top,
+                    right: ox + s(POPUP_W - PAD),
+                    bottom: oy + bottom,
+                },
+            ));
+        }
+
+        let graph_left = sf(PAD as f32);
+        let graph_right = sf((POPUP_W - PAD) as f32);
+        let graph_top = sf(GRAPH_TOP as f32);
+        let graph_bottom = sf((GRAPH_TOP + GRAPH_H) as f32);
+        history.series_into(graph_rx, graph_tx);
+        let n = graph_rx.len();
+        let peak = history.peak().max(1.0);
+
+        if self.base.len() != bits_len {
+            return false;
+        }
+        {
+            let bits = std::slice::from_raw_parts_mut(self.popup_surface.bits, bits_len);
+            bits.copy_from_slice(&self.base);
+            let mut canvas = Canvas::wrap(bits, surf_w, surf_h, ox, oy);
+
+            // Header badge background and state dot.
+            canvas.fill_round_rect(badge, badge_h / 2.0, C_BADGE);
+            canvas.fill_circle(
+                badge_x + badge_pad_x + dot_r,
+                sf(25.0),
+                dot_r,
+                if online { C_GREEN } else { C_RED },
+            );
+
+            // Graph baseline.
+            let hairline = sf(1.0).max(1.0);
+            canvas.fill_rect(
+                RectF::new(
+                    graph_left,
+                    graph_bottom - hairline,
+                    graph_right - graph_left,
+                    hairline,
+                ),
+                C_BORDER,
+            );
+
+            // Graph series, anti-aliased and clipped to the plot height.
+            if n >= 2 {
+                let inner_top = graph_top + sf(2.0);
+                let inner_bottom = graph_bottom - sf(2.0);
+                let step = (graph_right - graph_left) / (n - 1) as f32;
+                let stroke = sf(2.0).max(1.5);
+                let rx = &graph_rx[..];
+                let tx = &graph_tx[..];
+                for (series, color) in [(rx, C_GREEN), (tx, C_BLUE)] {
+                    let mut prev: Option<(f32, f32)> = None;
+                    for (i, value) in series.iter().enumerate() {
+                        let x = graph_left + i as f32 * step;
+                        let frac = ((value / peak) as f32).clamp(0.0, 1.0);
+                        let y = inner_bottom - frac * (inner_bottom - inner_top);
+                        if let Some((px, py)) = prev {
+                            canvas.line(px, py, x, y, stroke, color);
+                        }
+                        prev = Some((x, y));
+                    }
+                }
+            }
+
+            // Separator above the switches.
+            canvas.fill_rect(
+                RectF::new(
+                    sf(PAD as f32),
+                    sf(SEP_Y as f32),
+                    sf((POPUP_W - 2 * PAD) as f32),
+                    hairline,
+                ),
+                C_BORDER,
+            );
+
+            // GNOME-parity switches.
+            for (i, &on) in flags.iter().enumerate() {
+                let row_top = sf((TOGGLE_TOP + i as i32 * TOGGLE_H) as f32);
+                let track = RectF::new(
+                    sf((POPUP_W - PAD - 40) as f32),
+                    row_top + sf(3.0),
+                    sf(40.0),
+                    sf(22.0),
+                );
+                canvas.fill_round_rect(
+                    track,
+                    track.h / 2.0,
+                    if on { C_SWITCH_ON } else { C_SWITCH_OFF },
+                );
+                let knob_r = track.h / 2.0 - sf(2.0);
+                let knob_cx = if on {
+                    track.right() - knob_r - sf(2.0)
+                } else {
+                    track.x + knob_r + sf(2.0)
+                };
+                canvas.fill_circle(knob_cx, track.y + track.h / 2.0, knob_r, C_KNOB);
+            }
+        }
+
+        // ---- text ---------------------------------------------------------
+        let bits = settings.use_bits;
+        let rx_text = if online {
+            format_rate(total.rx, bits)
+        } else {
+            "—".to_string()
+        };
+        let tx_text = if online {
+            format_rate(total.tx, bits)
+        } else {
+            "—".to_string()
+        };
+        let primary = primary_interface(samples);
+        let session = session_label(online, primary);
+        let peak_text = format!("↓ peak {}", format_rate(history.peak(), bits));
+        let tx_legend = format!("↑ {}", format_rate(total.tx, bits));
+        let show_inactive = settings.show_inactive;
+        let listed = samples.iter().filter(|s| show_inactive || s.up).count();
+        let caption = format!("Interfaces · {}", listed);
+
+        let title_w = badge_x / scale - 8.0 - PAD as f32;
+        draw_text(
+            hdc,
+            self.fonts.title,
+            C_TITLE,
+            "Netr",
+            lrect(ox, oy, scale, PAD as f32, 12.0, title_w, 26.0),
+            DT_LEFT,
+        );
+        draw_text(
+            hdc,
+            self.fonts.body,
+            C_TITLE,
+            state_text,
+            lrect(
+                ox,
+                oy,
+                scale,
+                badge_x / scale + 22.0,
+                14.0,
+                badge_w / scale - 30.0,
+                22.0,
+            ),
+            DT_LEFT,
+        );
+
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_MUTED,
+            "Download",
+            lrect(
+                ox,
+                oy,
+                scale,
+                PAD as f32,
+                46.0,
+                (COL2 - 8 - PAD) as f32,
+                16.0,
+            ),
+            DT_LEFT,
+        );
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_MUTED,
+            "Upload",
+            lrect(
+                ox,
+                oy,
+                scale,
+                COL2 as f32,
+                46.0,
+                (POPUP_W - PAD - COL2) as f32,
+                16.0,
+            ),
+            DT_LEFT,
+        );
+        draw_text(
+            hdc,
+            self.fonts.value,
+            C_TITLE,
+            &rx_text,
+            lrect(
+                ox,
+                oy,
+                scale,
+                PAD as f32,
+                62.0,
+                (COL2 - 8 - PAD) as f32,
+                32.0,
+            ),
+            DT_LEFT,
+        );
+        draw_text(
+            hdc,
+            self.fonts.value,
+            C_TITLE,
+            &tx_text,
+            lrect(
+                ox,
+                oy,
+                scale,
+                COL2 as f32,
+                62.0,
+                (POPUP_W - PAD - COL2) as f32,
+                32.0,
+            ),
+            DT_LEFT,
+        );
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_MUTED,
+            &session,
+            lrect(
+                ox,
+                oy,
+                scale,
+                PAD as f32,
+                96.0,
+                (POPUP_W - 2 * PAD) as f32,
+                16.0,
+            ),
+            DT_LEFT,
+        );
+
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_GREEN,
+            &peak_text,
+            lrect(
+                ox,
+                oy,
+                scale,
+                PAD as f32,
+                194.0,
+                (COL2 - 8 - PAD) as f32,
+                14.0,
+            ),
+            DT_LEFT,
+        );
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_BLUE,
+            &tx_legend,
+            lrect(
+                ox,
+                oy,
+                scale,
+                COL2 as f32,
+                194.0,
+                (POPUP_W - PAD - COL2) as f32,
+                14.0,
+            ),
+            DT_LEFT,
+        );
+
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_MUTED,
+            &caption,
+            lrect(
+                ox,
+                oy,
+                scale,
+                PAD as f32,
+                216.0,
+                (POPUP_W - 2 * PAD) as f32,
+                16.0,
+            ),
+            DT_LEFT,
+        );
+
+        let mut shown = 0usize;
+        for (idx, sample) in samples.iter().enumerate() {
+            if !sample.up && !show_inactive {
+                continue;
+            }
+            if shown >= IFC_MAX {
+                break;
+            }
+            let y = (IFC_TOP + shown as i32 * IFC_ROW_H) as f32;
+            let row_color = if sample.up { C_TITLE } else { C_MUTED };
+            draw_text(
+                hdc,
+                self.fonts.body,
+                row_color,
+                &sample.name,
+                lrect(ox, oy, scale, PAD as f32, y, 130.0, 20.0),
+                DT_LEFT,
+            );
+            let kind = if sample.up {
+                sample.kind.label()
+            } else {
+                "down"
+            };
+            draw_text(
+                hdc,
+                self.fonts.small,
+                C_MUTED,
+                kind,
+                lrect(ox, oy, scale, 150.0, y, 54.0, 20.0),
+                DT_RIGHT,
+            );
+            let rate_text = if sample.up {
+                let rate = rates.get(idx).copied().unwrap_or_default();
+                format!(
+                    "↓ {}  ↑ {}",
+                    format_rate(rate.rx, bits),
+                    format_rate(rate.tx, bits)
+                )
+            } else {
+                "—".to_string()
+            };
+            draw_text(
+                hdc,
+                self.fonts.small,
+                row_color,
+                &rate_text,
+                lrect(
+                    ox,
+                    oy,
+                    scale,
+                    208.0,
+                    y,
+                    (POPUP_W - PAD) as f32 - 208.0,
+                    20.0,
+                ),
+                DT_RIGHT,
+            );
+            shown += 1;
+        }
+        if shown == 0 {
+            draw_text(
+                hdc,
+                self.fonts.small,
+                C_MUTED,
+                "No interfaces up",
+                lrect(
+                    ox,
+                    oy,
+                    scale,
+                    PAD as f32,
+                    IFC_TOP as f32,
+                    (POPUP_W - 2 * PAD) as f32,
+                    20.0,
+                ),
+                DT_LEFT,
+            );
+        }
+
+        for (i, label) in TOGGLE_LABELS.iter().enumerate() {
+            let y = (TOGGLE_TOP + i as i32 * TOGGLE_H) as f32;
+            draw_text(
+                hdc,
+                self.fonts.body,
+                C_TITLE,
+                label,
+                lrect(
+                    ox,
+                    oy,
+                    scale,
+                    PAD as f32,
+                    y,
+                    (POPUP_W - 2 * PAD - 52) as f32,
+                    TOGGLE_H as f32,
+                ),
+                DT_LEFT,
+            );
+        }
+
+        // GDI text writes colour bytes into the opaque interior; restore the
+        // alpha byte there (the rim and shadow in `base` are already sealed).
+        {
+            let bits = std::slice::from_raw_parts_mut(self.popup_surface.bits, bits_len);
+            let mask = &self.popup_surface.mask;
+            for (i, &m) in mask.iter().enumerate() {
+                if m == 255 {
+                    bits[i * 4 + 3] = 255;
+                }
+            }
+        }
+        true
+    }
+}
+
 // ---- application state ---------------------------------------------------
 
+type BarKey = (bool, u64, u64, bool, bool, u8, bool);
+
 struct App {
+    hwnd: HWND,
     popup: HWND,
     bar: HWND,
     samples: Vec<InterfaceSample>,
@@ -187,39 +1179,13 @@ struct App {
     history: History,
     autostart: bool,
     settings: Settings,
-    // Taskbar indicator state: text and width only change when the label does.
+    // Taskbar indicator cache: repaint only when the visible state changes.
     bar_text: String,
     bar_width: i32,
-    bar_key: (bool, u64, u64, bool, bool),
+    bar_key: BarKey,
     bar_light: bool,
     bar_shown: bool,
-    // GDI objects created once and reused for every paint.
-    font_title: HFONT,
-    font_value: HFONT,
-    font_body: HFONT,
-    font_small: HFONT,
-    font_panel: HFONT,
-    pen_rx: HPEN,
-    pen_tx: HPEN,
-    pen_sep: HPEN,
-    bg_brush: HBRUSH,
-    brush_switch_on: HBRUSH,
-    brush_switch_off: HBRUSH,
-    brush_knob: HBRUSH,
-    brush_green: HBRUSH,
-    brush_red: HBRUSH,
-    brush_bar_dark: HBRUSH,
-    brush_bar_light: HBRUSH,
-    pen_bar_border_dark: HPEN,
-    pen_bar_border_light: HPEN,
-    pen_icon_dark_fg: HPEN,
-    pen_icon_dark_red: HPEN,
-    pen_icon_light_fg: HPEN,
-    pen_icon_light_red: HPEN,
-    brush_icon_dark_fg: HBRUSH,
-    brush_icon_dark_red: HBRUSH,
-    brush_icon_light_fg: HBRUSH,
-    brush_icon_light_red: HBRUSH,
+    render: Renderer,
     // Scratch buffers reused by the graph draw, so painting allocates nothing.
     graph_rx: Vec<f64>,
     graph_tx: Vec<f64>,
@@ -277,41 +1243,45 @@ impl App {
 
     /// Update the taskbar indicator: icon + GNOME-style panel text, or just
     /// the icon when panel rates are hidden. Repaints/resizes only when the
-    /// label actually changes (or when forced by a theme/settings change).
+    /// visible state actually changes.
     fn refresh_bar(&mut self, force: bool) {
-        if self.bar.is_null() {
+        let bar = self.bar;
+        if bar.is_null() {
             return;
         }
-        let key = (
-            self.state == Connectivity::Online,
+        let icon = self.link_icon();
+        let online = self.state == Connectivity::Online;
+        let light = self.bar_light;
+        let key: BarKey = (
+            online,
             self.total.rx.to_bits(),
             self.total.tx.to_bits(),
             self.settings.use_bits,
             self.settings.show_panel_rates,
+            icon.id(),
+            light,
         );
         if !force && self.bar_width > 0 && self.bar_key == key {
             return;
         }
         let text = self.bar_label();
-        let width = unsafe {
-            let hdc = GetDC(null_mut());
-            if hdc.is_null() {
-                BAR_PAD_X * 2 + BAR_ICON + if text.is_empty() { 0 } else { BAR_GAP + 120 }
-            } else {
-                let w = measure_bar_width(hdc, self, &text);
-                ReleaseDC(null_mut(), hdc);
-                w
-            }
+        let Some((width, height)) = (unsafe { self.render.render_bar(&text, icon, online, light) })
+        else {
+            return;
         };
-        self.bar_text = text;
-        self.bar_key = key;
-        self.bar_width = width;
-        unsafe {
-            position_bar(self.bar, width);
-            InvalidateRect(self.bar, null(), 0);
-            UpdateWindow(self.bar);
+        let scale = self.render.scale;
+        let (x, y) = unsafe { bar_origin(bar, width, height, scale) };
+        let ok = unsafe { present_layered(bar, &self.render.bar_surface, x, y, width, height) };
+        if !ok {
+            return;
         }
-        self.bar_shown = true;
+        if !self.bar_shown {
+            unsafe { ShowWindow(bar, SW_SHOWNOACTIVATE) };
+            self.bar_shown = true;
+        }
+        self.bar_text = text;
+        self.bar_width = width;
+        self.bar_key = key;
     }
 
     /// Hide the indicator when the taskbar itself is hidden or slid off-screen
@@ -320,20 +1290,13 @@ impl App {
         if self.bar.is_null() {
             return;
         }
+        // Only hide the indicator when Explorer's taskbar window itself is
+        // hidden. Comparing taskbar/screen rectangles was fragile under DPI
+        // scaling and auto-hide and could hide the pill while Netr kept
+        // running with no way to bring it back.
         let visible = unsafe {
             let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
-            if taskbar.is_null() || IsWindowVisible(taskbar) == 0 {
-                true
-            } else {
-                let mut tb: RECT = std::mem::zeroed();
-                if GetWindowRect(taskbar, &mut tb) == 0 {
-                    true
-                } else {
-                    let sw = GetSystemMetrics(SM_CXSCREEN);
-                    let sh = GetSystemMetrics(SM_CYSCREEN);
-                    tb.bottom > 0 && tb.top < sh && tb.right > 0 && tb.left < sw
-                }
-            }
+            taskbar.is_null() || IsWindowVisible(taskbar) != 0
         };
         if visible != self.bar_shown {
             self.bar_shown = visible;
@@ -347,43 +1310,152 @@ impl App {
         }
     }
 
+    /// Render the popup card and, when it has a window, present it at its
+    /// anchored position. The card is a per-pixel-alpha layered window, so the
+    /// shadow and rounded corners blend over whatever is behind it.
+    fn render_popup(&mut self) {
+        let popup = self.popup;
+        let bar = self.bar;
+        let online = self.state == Connectivity::Online;
+        let total = self.total;
+        let settings = self.settings;
+        let autostart = self.autostart;
+        let scale = self.render.scale;
+        let App {
+            render,
+            samples,
+            rates,
+            history,
+            graph_rx,
+            graph_tx,
+            ..
+        } = self;
+        let mut view = PopupView {
+            online,
+            total,
+            samples: &*samples,
+            rates: &*rates,
+            history: &*history,
+            settings,
+            autostart,
+            graph_rx: &mut *graph_rx,
+            graph_tx: &mut *graph_tx,
+        };
+        let painted = unsafe { render.paint_popup(&mut view) };
+        if !painted {
+            return;
+        }
+        if !popup.is_null() {
+            let (card_w, card_h) = (render.card_w, render.card_h);
+            let (ox, oy) = (render.margin_x, render.margin_top);
+            let (cx, cy) = unsafe { popup_origin(bar, card_w, card_h, scale) };
+            let (w, h) = (render.popup_surface.width, render.popup_surface.height);
+            unsafe {
+                present_layered(popup, &render.popup_surface, cx - ox, cy - oy, w, h);
+            }
+        }
+    }
+
     /// Flip one of the three GNOME-parity switches, persist it and refresh
-    /// the taskbar indicator immediately.
+    /// the indicator and open popup immediately.
     fn toggle_setting(&mut self, index: usize) {
         match index {
-            0 => self.settings.use_bits = !self.settings.use_bits,
-            1 => self.settings.show_panel_rates = !self.settings.show_panel_rates,
-            2 => self.settings.show_inactive = !self.settings.show_inactive,
+            0 => {
+                self.settings.use_bits = !self.settings.use_bits;
+                settings::save(&self.settings);
+            }
+            1 => {
+                self.settings.show_panel_rates = !self.settings.show_panel_rates;
+                settings::save(&self.settings);
+            }
+            2 => {
+                self.settings.show_inactive = !self.settings.show_inactive;
+                settings::save(&self.settings);
+            }
+            3 => {
+                let enabled = !self.autostart;
+                if startup::set_enabled(enabled) {
+                    self.autostart = enabled;
+                }
+            }
             _ => return,
         }
-        settings::save(&self.settings);
         self.refresh_bar(true);
+        if !self.popup.is_null() && unsafe { IsWindowVisible(self.popup) } != 0 {
+            self.render_popup();
+        }
     }
+}
+
+// ---- layered window presentation -----------------------------------------
+
+/// Push `surface` to a layered window at `(x, y)` with per-pixel alpha.
+unsafe fn present_layered(
+    hwnd: HWND,
+    surface: &Surface,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> bool {
+    if surface.hdc.is_null() {
+        return false;
+    }
+    let screen = GetDC(null_mut());
+    if screen.is_null() {
+        return false;
+    }
+    let dst = POINT { x, y };
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let ok = UpdateLayeredWindow(
+        hwnd,
+        screen,
+        &dst,
+        &size,
+        surface.hdc,
+        &src,
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+    ReleaseDC(null_mut(), screen);
+    ok != 0
 }
 
 // ---- window procedures ---------------------------------------------------
 
-/// Toggle the popup window. Takes handles by value so no `&mut App` is alive
-/// while `ShowWindow`/`SetForegroundWindow` pump messages.
-fn toggle_popup(popup: HWND, bar: HWND) {
-    if popup.is_null() {
-        return;
-    }
+/// Toggle the popup window. Renders before showing so the first frame is
+/// already complete, and never pumps messages while `App` is borrowed.
+fn toggle_popup() {
+    let popup = match with_app(|app| app.popup) {
+        Some(popup) if !popup.is_null() => popup,
+        _ => return,
+    };
     unsafe {
         if IsWindowVisible(popup) != 0 {
             ShowWindow(popup, SW_HIDE);
             return;
         }
-        position_popup(popup, bar);
-        ShowWindow(popup, SW_SHOWNOACTIVATE);
-        UpdateWindow(popup);
+        with_app(|app| app.render_popup());
+        ShowWindow(popup, SW_SHOW);
         SetForegroundWindow(popup);
     }
 }
 
-/// Anchor the popup above the taskbar indicator (or below it when the taskbar
-/// is docked at the top), clamped to the screen.
-unsafe fn position_popup(popup: HWND, bar: HWND) {
+/// Where the visible popup card should go: anchored above the taskbar pill
+/// (or below it when the taskbar is docked at the top), clamped to the screen.
+unsafe fn popup_origin(bar: HWND, card_w: i32, card_h: i32, scale: f32) -> (i32, i32) {
+    let s = |v: f32| (v * scale).round() as i32;
     let mut anchor: RECT = std::mem::zeroed();
     let have_bar =
         !bar.is_null() && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut anchor) != 0;
@@ -393,22 +1465,23 @@ unsafe fn position_popup(popup: HWND, bar: HWND) {
     let (ax, above, below) = if have_bar {
         (
             (anchor.left + anchor.right) / 2,
-            anchor.top - POPUP_H - 8,
-            anchor.bottom + 8,
+            anchor.top - card_h - s(8.0),
+            anchor.bottom + s(8.0),
         )
     } else {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
-        (pt.x, pt.y - POPUP_H - 12, pt.y + 12)
+        (pt.x, pt.y - card_h - s(12.0), pt.y + s(12.0))
     };
-    let x = (ax - POPUP_W / 2).clamp(8, (screen_w - POPUP_W - 8).max(8));
-    let preferred = if above < 8 && below + POPUP_H <= screen_h - 8 {
+    let margin = s(8.0).max(4);
+    let x = (ax - card_w / 2).clamp(margin, (screen_w - card_w - margin).max(margin));
+    let preferred = if above < margin && below + card_h <= screen_h - margin {
         below
     } else {
         above
     };
-    let y = preferred.clamp(8, (screen_h - POPUP_H - 8).max(8));
-    SetWindowPos(popup, HWND_TOPMOST, x, y, POPUP_W, POPUP_H, SWP_SHOWWINDOW);
+    let y = preferred.clamp(margin, (screen_h - card_h - margin).max(margin));
+    (x, y)
 }
 
 unsafe fn taskbar_window() -> (HWND, Option<RECT>) {
@@ -430,48 +1503,40 @@ unsafe fn taskbar_window() -> (HWND, Option<RECT>) {
 /// Dock the pill inside the taskbar just left of the notification area (or
 /// above the clock on a vertical taskbar). Falls back to the bottom-right of
 /// the screen when no taskbar is found.
-unsafe fn position_bar(bar: HWND, width: i32) {
+unsafe fn bar_origin(bar: HWND, width: i32, height: i32, scale: f32) -> (i32, i32) {
+    let s = |v: f32| (v * scale).round() as i32;
+    let _ = bar;
     let (taskbar, rect) = taskbar_window();
-    let mut placed = false;
-    let mut x = 0;
-    let mut y = 0;
     if let Some(tb) = rect {
         let tb_w = tb.right - tb.left;
         let tb_h = tb.bottom - tb.top;
         if tb_w >= tb_h {
             let tray_class = wide("TrayNotifyWnd");
             let tray = FindWindowExW(taskbar, null_mut(), tray_class.as_ptr(), null());
-            let mut right = tb.right - 190 - width;
+            let mut right = tb.right - s(190.0) - width;
             if !tray.is_null() {
                 let mut tr: RECT = std::mem::zeroed();
                 if GetWindowRect(tray, &mut tr) != 0 {
-                    right = tr.left - width - 6;
+                    right = tr.left - width - s(6.0);
                 }
             }
-            x = right.clamp(tb.left + 4, (tb.right - width - 4).max(tb.left + 4));
-            y = tb.top + ((tb_h - BAR_H) / 2).max(0);
-            placed = true;
-        } else {
-            x = tb.left + ((tb_w - width) / 2).max(0);
-            y = (tb.bottom - BAR_H - 48).max(tb.top + 4);
-            placed = true;
+            let x = right.clamp(
+                tb.left + s(4.0),
+                (tb.right - width - s(4.0)).max(tb.left + s(4.0)),
+            );
+            let y = tb.top + ((tb_h - height) / 2).max(0);
+            return (x, y);
         }
+        let x = tb.left + ((tb_w - width) / 2).max(0);
+        let y = (tb.bottom - height - s(48.0)).max(tb.top + s(4.0));
+        return (x, y);
     }
-    if !placed {
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        x = (sw - width - 12).max(0);
-        y = (sh - BAR_H - 56).max(0);
-    }
-    SetWindowPos(
-        bar,
-        HWND_TOPMOST,
-        x,
-        y,
-        width,
-        BAR_H,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let sh = GetSystemMetrics(SM_CYSCREEN);
+    (
+        (sw - width - s(12.0)).max(0),
+        (sh - height - s(56.0)).max(0),
+    )
 }
 
 /// Show the context menu. Takes `hwnd` and `autostart` by value: the menu runs
@@ -496,6 +1561,9 @@ fn show_menu(hwnd: HWND, autostart: bool) {
 
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
+        // The menu owner is the hidden top-level window, not the NOACTIVATE
+        // taskbar pill: a NOACTIVATE window cannot be made foreground, and
+        // without that the menu would not dismiss correctly.
         SetForegroundWindow(hwnd);
         TrackPopupMenu(
             menu,
@@ -506,7 +1574,32 @@ fn show_menu(hwnd: HWND, autostart: bool) {
             hwnd,
             null(),
         );
+        // Standard Win32 dance: make the menu dismiss when clicking elsewhere.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+    }
+}
+
+/// Handle a command from the taskbar pill's context menu. Commands arrive as
+/// WM_COMMAND in `app_wndproc`, including while TrackPopupMenu runs its own
+/// modal message loop.
+fn handle_command(hwnd: HWND, id: usize) {
+    match id {
+        ID_AUTOSTART => {
+            with_app(|app| {
+                let enabled = !app.autostart;
+                if startup::set_enabled(enabled) {
+                    app.autostart = enabled;
+                    if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
+                        app.render_popup();
+                    }
+                }
+            });
+        }
+        ID_EXIT => unsafe {
+            DestroyWindow(hwnd);
+        },
+        _ => {}
     }
 }
 
@@ -523,19 +1616,36 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 /// One timer tick: sample, refresh the taskbar indicator and repaint the
 /// popup if it is open.
 fn tick() {
-    let popup = with_app(|app| {
+    with_app(|app| {
         app.sample();
         app.refresh_bar(false);
         app.sync_bar_visibility();
-        app.popup
-    });
-    if let Some(popup) = popup {
-        if !popup.is_null() && unsafe { IsWindowVisible(popup) } != 0 {
-            unsafe {
-                InvalidateRect(popup, null(), 0);
-                UpdateWindow(popup);
-            }
+        if !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0 {
+            app.render_popup();
         }
+    });
+}
+
+/// Re-read the theme and DPI scale after a settings/display change and rebuild
+/// the surfaces if the scale moved. Everything is reused when nothing changed.
+fn environment_changed() {
+    let dpi = unsafe { GetDpiForSystem() };
+    let scale = if dpi == 0 {
+        1.0
+    } else {
+        (dpi as f32 / 96.0).clamp(0.75, 4.0)
+    };
+    let popup_visible = with_app(|app| {
+        if (app.render.scale - scale).abs() > 0.001 && app.render.set_scale(scale) {
+            app.bar_width = 0;
+        }
+        app.bar_light = taskbar_is_light();
+        app.refresh_bar(true);
+        !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0
+    })
+    .unwrap_or(false);
+    if popup_visible {
+        with_app(|app| app.render_popup());
     }
 }
 
@@ -549,8 +1659,8 @@ unsafe extern "system" fn app_wndproc(
     if created != 0 && message == created {
         // Explorer restarted: dock the indicator again on the new taskbar.
         with_app(|app| {
+            app.bar_shown = false;
             app.refresh_bar(true);
-            app.bar_shown = true;
         });
         return 0;
     }
@@ -560,12 +1670,12 @@ unsafe extern "system" fn app_wndproc(
             tick();
             0
         }
-        WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
-            // Theme, DPI or resolution changed: refresh palette and position.
-            with_app(|app| {
-                app.bar_light = taskbar_is_light();
-                app.refresh_bar(true);
-            });
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            environment_changed();
+            0
+        }
+        WM_COMMAND => {
+            handle_command(hwnd, wparam & 0xFFFF);
             0
         }
         WM_DESTROY => {
@@ -583,30 +1693,21 @@ unsafe extern "system" fn bar_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_PAINT => {
-            paint_bar(hwnd);
-            0
-        }
         WM_LBUTTONUP => {
-            if let Some((popup, bar)) = with_app(|app| (app.popup, app.bar)) {
-                toggle_popup(popup, bar);
-            }
+            toggle_popup();
             0
         }
         WM_RBUTTONUP | WM_CONTEXTMENU => {
-            if let Some((owner, autostart)) = with_app(|app| (app.bar, app.autostart)) {
-                show_menu(owner, autostart);
+            if let Some((owner, autostart)) = with_app(|app| (app.hwnd, app.autostart)) {
+                if !owner.is_null() {
+                    show_menu(owner, autostart);
+                }
             }
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-        WM_DISPLAYCHANGE => {
-            let width = with_app(|app| app.bar_width);
-            if let Some(width) = width {
-                if width > 0 {
-                    position_bar(hwnd, width);
-                }
-            }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            environment_changed();
             0
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -620,616 +1721,60 @@ unsafe extern "system" fn popup_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_PAINT => {
-            paint_popup(hwnd);
-            0
-        }
         WM_LBUTTONUP => {
-            // The popup has no child controls: hit-test the three switch rows.
+            // The popup has no child controls: hit-test the stored switch rows.
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if (PAD..=POPUP_W - PAD).contains(&x) {
-                let index = (0..TOGGLE_LABELS.len()).find(|&i| {
-                    let top = TOGGLE_TOP + i as i32 * TOGGLE_H;
-                    (top..top + TOGGLE_H).contains(&y)
-                });
-                if let Some(index) = index {
-                    with_app(|app| app.toggle_setting(index));
-                    InvalidateRect(hwnd, null(), 0);
-                    UpdateWindow(hwnd);
+            with_app(|app| {
+                let hit = app
+                    .render
+                    .hits
+                    .iter()
+                    .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                    .map(|(index, _)| *index);
+                if let Some(index) = hit {
+                    app.toggle_setting(index);
                 }
+            });
+            0
+        }
+        WM_ACTIVATE => {
+            // Hiding synchronously from WM_ACTIVATE can re-enter activation;
+            // defer it to a posted message.
+            if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+                PostMessageW(hwnd, WM_APP_HIDE, 0, 0);
             }
             0
         }
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-        WM_ACTIVATE => {
-            if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
-                ShowWindow(hwnd, SW_HIDE);
-            }
+        WM_APP_HIDE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_DPICHANGED => {
+            environment_changed();
             0
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
 
-// ---- painting ------------------------------------------------------------
-
-unsafe fn draw_text(
-    hdc: HDC,
-    text: &str,
-    rect: &mut RECT,
-    color: COLORREF,
-    font: HFONT,
-    format: u32,
-) {
-    let old = SelectObject(hdc, font as HGDIOBJ);
-    SetTextColor(hdc, color);
-    SetBkMode(hdc, TRANSPARENT as i32);
-    let w = wide(text);
-    DrawTextW(hdc, w.as_ptr(), -1, rect, format);
-    SelectObject(hdc, old);
-}
-
-unsafe fn text_width(hdc: HDC, text: &str, font: HFONT) -> i32 {
-    let old = SelectObject(hdc, font as HGDIOBJ);
-    let w = wide(text);
-    let mut size = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(
-        hdc,
-        w.as_ptr(),
-        (w.len().saturating_sub(1)) as i32,
-        &mut size,
-    );
-    SelectObject(hdc, old);
-    size.cx
-}
-
-unsafe fn measure_bar_width(hdc: HDC, app: &App, text: &str) -> i32 {
-    let mut width = BAR_PAD_X * 2 + BAR_ICON;
-    if !text.is_empty() {
-        width += BAR_GAP + text_width(hdc, text, app.font_panel);
-    }
-    width.max(BAR_H)
-}
-
-unsafe fn draw_line(hdc: HDC, pen: HPEN, x1: i32, y1: i32, x2: i32, y2: i32) {
-    let old = SelectObject(hdc, pen as HGDIOBJ);
-    MoveToEx(hdc, x1, y1, null_mut());
-    LineTo(hdc, x2, y2);
-    SelectObject(hdc, old);
-}
-
-unsafe fn draw_dot(hdc: HDC, x: i32, y: i32, brush: HBRUSH) {
-    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
-    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    Ellipse(hdc, x, y, x + 8, y + 8);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-}
-
-unsafe fn draw_switch(hdc: HDC, app: &App, x: i32, y: i32, on: bool) {
-    let old_brush = SelectObject(
-        hdc,
-        if on {
-            app.brush_switch_on as HGDIOBJ
-        } else {
-            app.brush_switch_off as HGDIOBJ
-        },
-    );
-    let old_pen = SelectObject(hdc, app.pen_sep as HGDIOBJ);
-    RoundRect(hdc, x, y, x + 40, y + 22, 22, 22);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-
-    let kx = if on { x + 21 } else { x + 3 };
-    let old_brush = SelectObject(hdc, app.brush_knob as HGDIOBJ);
-    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    Ellipse(hdc, kx, y + 3, kx + 16, y + 25);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-}
-
-unsafe fn draw_arc(hdc: HDC, cx: i32, cy: i32, r: f32, a0: f32, a1: f32, steps: usize) {
-    let mut pts = [POINT { x: 0, y: 0 }; 33];
-    let steps = steps.min(32);
-    for (i, p) in pts.iter_mut().take(steps + 1).enumerate() {
-        let t = i as f32 / steps as f32;
-        let a = (a0 + (a1 - a0) * t).to_radians();
-        *p = POINT {
-            x: cx + (r * a.cos()).round() as i32,
-            y: cy + (r * a.sin()).round() as i32,
-        };
-    }
-    Polyline(hdc, pts.as_ptr(), steps as i32 + 1);
-}
-
-/// Draw a 16x16 link-state glyph using GDI vector primitives.
-unsafe fn draw_link_icon(hdc: HDC, icon: LinkIcon, x: i32, y: i32, pen: HPEN, brush: HBRUSH) {
-    let old_pen = SelectObject(hdc, pen as HGDIOBJ);
-    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
-    match icon {
-        LinkIcon::Wifi => {
-            draw_arc(hdc, x + 8, y + 13, 7.0, -140.0, -40.0, 8);
-            draw_arc(hdc, x + 8, y + 13, 4.0, -140.0, -40.0, 8);
-            let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-            Ellipse(hdc, x + 7, y + 12, x + 10, y + 15);
-            SelectObject(hdc, old_pen);
-        }
-        LinkIcon::Ethernet => {
-            let outline = [
-                POINT { x: x + 2, y: y + 3 },
-                POINT {
-                    x: x + 14,
-                    y: y + 3,
-                },
-                POINT {
-                    x: x + 14,
-                    y: y + 11,
-                },
-                POINT {
-                    x: x + 2,
-                    y: y + 11,
-                },
-                POINT { x: x + 2, y: y + 3 },
-            ];
-            Polyline(hdc, outline.as_ptr(), outline.len() as i32);
-            MoveToEx(hdc, x + 8, y + 11, null_mut());
-            LineTo(hdc, x + 8, y + 13);
-            MoveToEx(hdc, x + 5, y + 14, null_mut());
-            LineTo(hdc, x + 11, y + 14);
-        }
-        LinkIcon::Vpn => {
-            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            RoundRect(hdc, x + 4, y + 8, x + 12, y + 14, 2, 2);
-            draw_arc(hdc, x + 8, y + 8, 2.6, 180.0, 360.0, 8);
-            MoveToEx(hdc, x + 5, y + 7, null_mut());
-            LineTo(hdc, x + 5, y + 9);
-            MoveToEx(hdc, x + 11, y + 7, null_mut());
-            LineTo(hdc, x + 11, y + 9);
-            SelectObject(hdc, old_brush);
-        }
-        LinkIcon::Offline => {
-            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-            draw_arc(hdc, x + 8, y + 8, 5.0, 0.0, 360.0, 16);
-            SelectObject(hdc, old_brush);
-            MoveToEx(hdc, x + 5, y + 5, null_mut());
-            LineTo(hdc, x + 11, y + 11);
-        }
-    }
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-}
-
-unsafe fn paint_bar(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    if hdc.is_null() {
-        return;
-    }
-    with_app(|app| paint_bar_inner(hdc, app));
-    EndPaint(hwnd, &ps);
-}
-
-unsafe fn paint_bar_inner(hdc: HDC, app: &App) {
-    let width = app.bar_width.max(BAR_H);
-    let light = app.bar_light;
-    let online = app.state == Connectivity::Online;
-
-    let old_brush = SelectObject(
-        hdc,
-        if light {
-            app.brush_bar_light as HGDIOBJ
-        } else {
-            app.brush_bar_dark as HGDIOBJ
-        },
-    );
-    let old_pen = SelectObject(
-        hdc,
-        if light {
-            app.pen_bar_border_light as HGDIOBJ
-        } else {
-            app.pen_bar_border_dark as HGDIOBJ
-        },
-    );
-    RoundRect(hdc, 0, 0, width, BAR_H, BAR_H, BAR_H);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-
-    let (icon_pen, icon_brush) = match (light, online) {
-        (false, true) => (app.pen_icon_dark_fg, app.brush_icon_dark_fg),
-        (false, false) => (app.pen_icon_dark_red, app.brush_icon_dark_red),
-        (true, true) => (app.pen_icon_light_fg, app.brush_icon_light_fg),
-        (true, false) => (app.pen_icon_light_red, app.brush_icon_light_red),
-    };
-    let icon_x = BAR_PAD_X;
-    let icon_y = (BAR_H - BAR_ICON) / 2;
-    draw_link_icon(hdc, app.link_icon(), icon_x, icon_y, icon_pen, icon_brush);
-
-    if !app.bar_text.is_empty() {
-        let mut r = RECT {
-            left: icon_x + BAR_ICON + BAR_GAP,
-            top: 0,
-            right: width - BAR_PAD_X,
-            bottom: BAR_H,
-        };
-        let color = if online {
-            if light {
-                FG_LIGHT
-            } else {
-                FG
-            }
-        } else if light {
-            RED_LIGHT
-        } else {
-            RED
-        };
-        draw_text(
-            hdc,
-            app.bar_text.as_str(),
-            &mut r,
-            color,
-            app.font_panel,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-    }
-}
-
-unsafe fn paint_popup(hwnd: HWND) {
-    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    if hdc.is_null() {
-        return;
-    }
-    // Paint straight from the app state: no sample, rate or history clones.
-    with_app(|app| paint_popup_inner(hdc, app));
-    EndPaint(hwnd, &ps);
-}
-
-unsafe fn paint_popup_inner(hdc: HDC, app: &mut App) {
-    let client = RECT {
-        left: 0,
-        top: 0,
-        right: POPUP_W,
-        bottom: POPUP_H,
-    };
-    FillRect(hdc, &client, app.bg_brush);
-
-    let online = app.state == Connectivity::Online;
-    let bits = app.settings.use_bits;
-    let total = app.total;
-    let font_title = app.font_title;
-    let font_value = app.font_value;
-    let font_body = app.font_body;
-    let font_small = app.font_small;
-
-    // Header: title + state badge (dot + label), like the GNOME popup.
-    let mut r = RECT {
-        left: PAD,
-        top: 12,
-        right: POPUP_W - PAD,
-        bottom: 38,
-    };
-    draw_text(
-        hdc,
-        "Netr",
-        &mut r,
-        FG,
-        font_title,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let state_text = if online { "Online" } else { "Offline" };
-    let sw = text_width(hdc, state_text, font_body);
-    let mut r = RECT {
-        left: PAD,
-        top: 12,
-        right: POPUP_W - PAD,
-        bottom: 38,
-    };
-    draw_text(
-        hdc,
-        state_text,
-        &mut r,
-        if online { GREEN } else { RED },
-        font_body,
-        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-    );
-    draw_dot(
-        hdc,
-        POPUP_W - PAD - sw - 14,
-        21,
-        if online {
-            app.brush_green
-        } else {
-            app.brush_red
-        },
-    );
-
-    // Hero: Download / Upload columns + session line.
-    let mut r = RECT {
-        left: PAD,
-        top: 46,
-        right: COL2 - 8,
-        bottom: 62,
-    };
-    draw_text(
-        hdc,
-        "Download",
-        &mut r,
-        MUTED,
-        font_small,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let mut r = RECT {
-        left: COL2,
-        top: 46,
-        right: POPUP_W - PAD,
-        bottom: 62,
-    };
-    draw_text(
-        hdc,
-        "Upload",
-        &mut r,
-        MUTED,
-        font_small,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let rx_text = if online {
-        format_rate(total.rx, bits)
-    } else {
-        "—".to_string()
-    };
-    let tx_text = if online {
-        format_rate(total.tx, bits)
-    } else {
-        "—".to_string()
-    };
-    let mut r = RECT {
-        left: PAD,
-        top: 62,
-        right: COL2 - 8,
-        bottom: 92,
-    };
-    draw_text(
-        hdc,
-        &rx_text,
-        &mut r,
-        FG,
-        font_value,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let mut r = RECT {
-        left: COL2,
-        top: 62,
-        right: POPUP_W - PAD,
-        bottom: 92,
-    };
-    draw_text(
-        hdc,
-        &tx_text,
-        &mut r,
-        FG,
-        font_value,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let primary = primary_interface(&app.samples);
-    let session = session_label(online, primary);
-    let mut r = RECT {
-        left: PAD,
-        top: 96,
-        right: POPUP_W - PAD,
-        bottom: 112,
-    };
-    draw_text(
-        hdc,
-        &session,
-        &mut r,
-        MUTED,
-        font_small,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-
-    // Graph + legend.
-    let graph_rect = RECT {
-        left: PAD,
-        top: GRAPH_TOP,
-        right: POPUP_W - PAD,
-        bottom: GRAPH_TOP + GRAPH_H,
-    };
-    draw_line(
-        hdc,
-        app.pen_sep,
-        graph_rect.left,
-        graph_rect.bottom - 1,
-        graph_rect.right,
-        graph_rect.bottom - 1,
-    );
-    app.history
-        .series_into(&mut app.graph_rx, &mut app.graph_tx);
-    let n = app.graph_rx.len();
-    let peak = app.history.peak().max(1.0);
-    let gw = (graph_rect.right - graph_rect.left) as f32;
-    let gh = GRAPH_H as f32;
-    if n >= 2 {
-        let step = gw / (n - 1) as f32;
-        for (series, pen) in [(&app.graph_rx, app.pen_rx), (&app.graph_tx, app.pen_tx)] {
-            let old = SelectObject(hdc, pen as HGDIOBJ);
-            for (i, v) in series.iter().enumerate() {
-                let x = graph_rect.left + (i as f32 * step) as i32;
-                let yy = graph_rect.bottom - ((v / peak) as f32 * (gh - 2.0)) as i32;
-                if i == 0 {
-                    MoveToEx(hdc, x, yy, null_mut());
-                } else {
-                    LineTo(hdc, x, yy);
-                }
-            }
-            SelectObject(hdc, old);
-        }
-    }
-    let peak_text = format!("↓ peak {}", format_rate(app.history.peak(), bits));
-    let tx_legend = format!("↑ {}", format_rate(total.tx, bits));
-    let mut r = RECT {
-        left: PAD,
-        top: 194,
-        right: COL2 - 8,
-        bottom: 208,
-    };
-    draw_text(
-        hdc,
-        &peak_text,
-        &mut r,
-        GREEN,
-        font_small,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let mut r = RECT {
-        left: COL2,
-        top: 194,
-        right: POPUP_W - PAD,
-        bottom: 208,
-    };
-    draw_text(
-        hdc,
-        &tx_legend,
-        &mut r,
-        BLUE,
-        font_small,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-
-    // Interfaces: caption + up to six rows, optionally including down links.
-    let show_inactive = app.settings.show_inactive;
-    let listed = app.samples.iter().filter(|s| show_inactive || s.up).count();
-    let caption = format!("Interfaces · {}", listed);
-    let mut r = RECT {
-        left: PAD,
-        top: 216,
-        right: POPUP_W - PAD,
-        bottom: 232,
-    };
-    draw_text(
-        hdc,
-        &caption,
-        &mut r,
-        MUTED,
-        font_small,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    let mut shown = 0usize;
-    for (idx, s) in app.samples.iter().enumerate() {
-        if !s.up && !show_inactive {
-            continue;
-        }
-        if shown >= IFC_MAX {
-            break;
-        }
-        let y = IFC_TOP + shown as i32 * IFC_ROW_H;
-        let row_color = if s.up { FG } else { MUTED };
-        let mut r = RECT {
-            left: PAD,
-            top: y,
-            right: 124,
-            bottom: y + 20,
-        };
-        draw_text(
-            hdc,
-            &s.name,
-            &mut r,
-            row_color,
-            font_body,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        let kind = if s.up { s.kind.label() } else { "down" };
-        let mut r = RECT {
-            left: 130,
-            top: y,
-            right: 190,
-            bottom: y + 20,
-        };
-        draw_text(
-            hdc,
-            kind,
-            &mut r,
-            MUTED,
-            font_small,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-        );
-        let rate_text = if s.up {
-            let rate = app.rates.get(idx).copied().unwrap_or_default();
-            format!(
-                "↓ {}  ↑ {}",
-                format_rate(rate.rx, bits),
-                format_rate(rate.tx, bits)
-            )
-        } else {
-            "—".to_string()
-        };
-        let mut r = RECT {
-            left: 194,
-            top: y,
-            right: POPUP_W - PAD,
-            bottom: y + 20,
-        };
-        draw_text(
-            hdc,
-            &rate_text,
-            &mut r,
-            if s.up { FG } else { MUTED },
-            font_small,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-        );
-        shown += 1;
-    }
-    if shown == 0 {
-        let mut r = RECT {
-            left: PAD,
-            top: IFC_TOP,
-            right: POPUP_W - PAD,
-            bottom: IFC_TOP + 20,
-        };
-        draw_text(
-            hdc,
-            "No interfaces up",
-            &mut r,
-            MUTED,
-            font_small,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-    }
-
-    // Separator + three GNOME-parity switches.
-    draw_line(hdc, app.pen_sep, PAD, SEP_Y, POPUP_W - PAD, SEP_Y);
-    let flags = [
-        app.settings.use_bits,
-        app.settings.show_panel_rates,
-        app.settings.show_inactive,
-    ];
-    for (i, label) in TOGGLE_LABELS.iter().enumerate() {
-        let y = TOGGLE_TOP + i as i32 * TOGGLE_H;
-        let mut r = RECT {
-            left: PAD,
-            top: y,
-            right: POPUP_W - PAD - 52,
-            bottom: y + TOGGLE_H,
-        };
-        draw_text(
-            hdc,
-            label,
-            &mut r,
-            FG,
-            font_body,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
-        draw_switch(hdc, app, POPUP_W - PAD - 40, y + 3, flags[i]);
-    }
-}
-
 // ---- headless preview and benchmark --------------------------------------
 
-/// Write a 32-bit top-down BMP from a pixel buffer.
-unsafe fn save_bmp(path: &str, bits: *const u8, width: i32, height: i32) -> bool {
+/// Write a `width` x `height` region of a 32-bit top-down bitmap as a BMP.
+unsafe fn save_bmp_region(
+    path: &str,
+    bits: *const u8,
+    stride: usize,
+    width: i32,
+    height: i32,
+) -> bool {
     use std::io::Write;
-    let stride = (width * 4) as usize;
-    let image = stride * height as usize;
+    let row = (width * 4) as usize;
+    let image = row * height as usize;
     let mut header = Vec::with_capacity(54);
     let file_size = 54 + image;
     header.extend_from_slice(b"BM");
@@ -1247,186 +1792,22 @@ unsafe fn save_bmp(path: &str, bits: *const u8, width: i32, height: i32) -> bool
     let Ok(mut file) = std::fs::File::create(path) else {
         return false;
     };
-    let pixels = std::slice::from_raw_parts(bits, image);
-    file.write_all(&header).is_ok() && file.write_all(pixels).is_ok()
-}
-
-struct Gdi {
-    font_title: HFONT,
-    font_value: HFONT,
-    font_body: HFONT,
-    font_small: HFONT,
-    font_panel: HFONT,
-    pen_rx: HPEN,
-    pen_tx: HPEN,
-    pen_sep: HPEN,
-    bg_brush: HBRUSH,
-    brush_switch_on: HBRUSH,
-    brush_switch_off: HBRUSH,
-    brush_knob: HBRUSH,
-    brush_green: HBRUSH,
-    brush_red: HBRUSH,
-    brush_bar_dark: HBRUSH,
-    brush_bar_light: HBRUSH,
-    pen_bar_border_dark: HPEN,
-    pen_bar_border_light: HPEN,
-    pen_icon_dark_fg: HPEN,
-    pen_icon_dark_red: HPEN,
-    pen_icon_light_fg: HPEN,
-    pen_icon_light_red: HPEN,
-    brush_icon_dark_fg: HBRUSH,
-    brush_icon_dark_red: HBRUSH,
-    brush_icon_light_fg: HBRUSH,
-    brush_icon_light_red: HBRUSH,
-}
-
-impl Gdi {
-    unsafe fn new() -> Self {
-        let seg = wide("Segoe UI");
-        Self {
-            font_title: CreateFontW(
-                20,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD as i32,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                seg.as_ptr(),
-            ),
-            font_value: CreateFontW(
-                22,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD as i32,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                seg.as_ptr(),
-            ),
-            font_body: CreateFontW(
-                14,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                seg.as_ptr(),
-            ),
-            font_small: CreateFontW(
-                12,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                seg.as_ptr(),
-            ),
-            font_panel: CreateFontW(
-                14,
-                0,
-                0,
-                0,
-                FW_SEMIBOLD as i32,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                seg.as_ptr(),
-            ),
-            pen_rx: CreatePen(PS_SOLID, 2, GREEN),
-            pen_tx: CreatePen(PS_SOLID, 2, BLUE),
-            pen_sep: CreatePen(PS_SOLID, 1, SEP),
-            bg_brush: CreateSolidBrush(BG),
-            brush_switch_on: CreateSolidBrush(SWITCH_ON),
-            brush_switch_off: CreateSolidBrush(SWITCH_OFF),
-            brush_knob: CreateSolidBrush(KNOB),
-            brush_green: CreateSolidBrush(GREEN),
-            brush_red: CreateSolidBrush(RED),
-            brush_bar_dark: CreateSolidBrush(BAR_BG_DARK),
-            brush_bar_light: CreateSolidBrush(BAR_BG_LIGHT),
-            pen_bar_border_dark: CreatePen(PS_SOLID, 1, BAR_BORDER_DARK),
-            pen_bar_border_light: CreatePen(PS_SOLID, 1, BAR_BORDER_LIGHT),
-            pen_icon_dark_fg: CreatePen(PS_SOLID, 2, FG),
-            pen_icon_dark_red: CreatePen(PS_SOLID, 2, RED),
-            pen_icon_light_fg: CreatePen(PS_SOLID, 2, FG_LIGHT),
-            pen_icon_light_red: CreatePen(PS_SOLID, 2, RED_LIGHT),
-            brush_icon_dark_fg: CreateSolidBrush(FG),
-            brush_icon_dark_red: CreateSolidBrush(RED),
-            brush_icon_light_fg: CreateSolidBrush(FG_LIGHT),
-            brush_icon_light_red: CreateSolidBrush(RED_LIGHT),
+    if file.write_all(&header).is_err() {
+        return false;
+    }
+    for y in 0..height as usize {
+        let start = bits.add(y * stride);
+        let slice = std::slice::from_raw_parts(start, row);
+        if file.write_all(slice).is_err() {
+            return false;
         }
     }
-
-    unsafe fn destroy(&self) {
-        for h in [
-            self.font_title as HGDIOBJ,
-            self.font_value as HGDIOBJ,
-            self.font_body as HGDIOBJ,
-            self.font_small as HGDIOBJ,
-            self.font_panel as HGDIOBJ,
-            self.pen_rx as HGDIOBJ,
-            self.pen_tx as HGDIOBJ,
-            self.pen_sep as HGDIOBJ,
-            self.bg_brush as HGDIOBJ,
-            self.brush_switch_on as HGDIOBJ,
-            self.brush_switch_off as HGDIOBJ,
-            self.brush_knob as HGDIOBJ,
-            self.brush_green as HGDIOBJ,
-            self.brush_red as HGDIOBJ,
-            self.brush_bar_dark as HGDIOBJ,
-            self.brush_bar_light as HGDIOBJ,
-            self.pen_bar_border_dark as HGDIOBJ,
-            self.pen_bar_border_light as HGDIOBJ,
-            self.pen_icon_dark_fg as HGDIOBJ,
-            self.pen_icon_dark_red as HGDIOBJ,
-            self.pen_icon_light_fg as HGDIOBJ,
-            self.pen_icon_light_red as HGDIOBJ,
-            self.brush_icon_dark_fg as HGDIOBJ,
-            self.brush_icon_dark_red as HGDIOBJ,
-            self.brush_icon_light_fg as HGDIOBJ,
-            self.brush_icon_light_red as HGDIOBJ,
-        ] {
-            if !h.is_null() {
-                DeleteObject(h);
-            }
-        }
-    }
+    true
 }
 
-/// Build a synthetic app state for previews and benchmarks: one Wi-Fi link
-/// and one VPN, a 60-sample history, and rates derived from a fake step.
-fn synthetic_app(online: bool, gdi: &Gdi) -> App {
+/// Build a synthetic state for previews and benchmarks: one Wi-Fi link and
+/// one VPN, a 60-sample history, and rates derived from a fake step.
+fn synthetic_app(online: bool, render: Renderer) -> App {
     let mut samples = Vec::new();
     let mut prev = Vec::new();
     let mut history = History::new(60);
@@ -1475,6 +1856,7 @@ fn synthetic_app(online: bool, gdi: &Gdi) -> App {
     };
     let total = totals(&samples, &rates);
     App {
+        hwnd: null_mut(),
         popup: null_mut(),
         bar: null_mut(),
         samples,
@@ -1488,35 +1870,10 @@ fn synthetic_app(online: bool, gdi: &Gdi) -> App {
         settings: Settings::default(),
         bar_text: String::new(),
         bar_width: 0,
-        bar_key: (false, 0, 0, false, false),
+        bar_key: (false, 0, 0, false, false, 0, false),
         bar_light: false,
         bar_shown: false,
-        font_title: gdi.font_title,
-        font_value: gdi.font_value,
-        font_body: gdi.font_body,
-        font_small: gdi.font_small,
-        font_panel: gdi.font_panel,
-        pen_rx: gdi.pen_rx,
-        pen_tx: gdi.pen_tx,
-        pen_sep: gdi.pen_sep,
-        bg_brush: gdi.bg_brush,
-        brush_switch_on: gdi.brush_switch_on,
-        brush_switch_off: gdi.brush_switch_off,
-        brush_knob: gdi.brush_knob,
-        brush_green: gdi.brush_green,
-        brush_red: gdi.brush_red,
-        brush_bar_dark: gdi.brush_bar_dark,
-        brush_bar_light: gdi.brush_bar_light,
-        pen_bar_border_dark: gdi.pen_bar_border_dark,
-        pen_bar_border_light: gdi.pen_bar_border_light,
-        pen_icon_dark_fg: gdi.pen_icon_dark_fg,
-        pen_icon_dark_red: gdi.pen_icon_dark_red,
-        pen_icon_light_fg: gdi.pen_icon_light_fg,
-        pen_icon_light_red: gdi.pen_icon_light_red,
-        brush_icon_dark_fg: gdi.brush_icon_dark_fg,
-        brush_icon_dark_red: gdi.brush_icon_dark_red,
-        brush_icon_light_fg: gdi.brush_icon_light_fg,
-        brush_icon_light_red: gdi.brush_icon_light_red,
+        render,
         graph_rx: Vec::with_capacity(64),
         graph_tx: Vec::with_capacity(64),
     }
@@ -1525,102 +1882,56 @@ fn synthetic_app(online: bool, gdi: &Gdi) -> App {
 /// Render the popup and taskbar indicator to BMPs without a window. Used to
 /// check the layout on a machine that is not running Windows (wine / CI).
 pub fn preview(path: &str) {
-    unsafe {
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: POPUP_W,
-            biHeight: -POPUP_H,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let screen = GetDC(null_mut());
-        let dib = CreateDIBSection(screen, &bmi, 0, &mut bits, null_mut(), 0);
-        ReleaseDC(null_mut(), screen);
-        if dib.is_null() || bits.is_null() {
+    let stem = path.strip_suffix(".bmp").unwrap_or(path);
+    for (online, suffix) in [(true, ""), (false, "-offline")] {
+        let Some(render) = (unsafe { Renderer::new(1.0) }) else {
             errln!("could not create the preview surface");
             return;
-        }
-        let hdc = CreateCompatibleDC(null_mut());
-        if hdc.is_null() {
-            DeleteObject(dib as HGDIOBJ);
-            errln!("could not create the preview DC");
-            return;
-        }
-        let old = SelectObject(hdc, dib as HGDIOBJ);
-        let gdi = Gdi::new();
-        let stem = path.strip_suffix(".bmp").unwrap_or(path);
-
-        for (online, suffix) in [(true, ""), (false, "-offline")] {
-            let mut app = synthetic_app(online, &gdi);
-            paint_popup_inner(hdc, &mut app);
-            let file = if suffix.is_empty() {
-                path.to_string()
-            } else {
-                format!("{stem}{suffix}.bmp")
-            };
-            if save_bmp(&file, bits as *const u8, POPUP_W, POPUP_H) {
+        };
+        let mut app = synthetic_app(online, render);
+        app.render_popup();
+        let file = if suffix.is_empty() {
+            path.to_string()
+        } else {
+            format!("{stem}{suffix}.bmp")
+        };
+        unsafe {
+            let surface = &app.render.popup_surface;
+            if save_bmp_region(
+                &file,
+                surface.bits,
+                (surface.width * 4) as usize,
+                surface.width,
+                surface.height,
+            ) {
                 outln!("wrote {file}");
             } else {
                 errln!("could not write {file}");
             }
-
-            // Taskbar indicator strip at its natural width.
-            app.bar_text = app.bar_label();
-            let width = measure_bar_width(hdc, &app, &app.bar_text).max(BAR_H);
-            app.bar_width = width;
-            let mut pbmi: BITMAPINFO = std::mem::zeroed();
-            pbmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -BAR_H,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            };
-            let mut pbits: *mut core::ffi::c_void = null_mut();
-            let pscreen = GetDC(null_mut());
-            let pdib = CreateDIBSection(pscreen, &pbmi, 0, &mut pbits, null_mut(), 0);
-            ReleaseDC(null_mut(), pscreen);
-            if !pdib.is_null() && !pbits.is_null() {
-                let phdc = CreateCompatibleDC(null_mut());
-                if !phdc.is_null() {
-                    let pold = SelectObject(phdc, pdib as HGDIOBJ);
-                    paint_bar_inner(phdc, &app);
-                    SelectObject(phdc, pold);
-                    DeleteDC(phdc);
-                    let bar_file = format!("{stem}-bar{suffix}.bmp");
-                    if save_bmp(&bar_file, pbits as *const u8, width, BAR_H) {
-                        outln!("wrote {bar_file}");
-                    }
-                }
-                DeleteObject(pdib as HGDIOBJ);
-            }
         }
 
-        SelectObject(hdc, old);
-        DeleteObject(dib as HGDIOBJ);
-        DeleteDC(hdc);
-        gdi.destroy();
+        let text = app.bar_label();
+        let icon = app.link_icon();
+        let online_now = app.state == Connectivity::Online;
+        if let Some((w, h)) = unsafe { app.render.render_bar(&text, icon, online_now, false) } {
+            let bar_file = format!("{stem}-bar{suffix}.bmp");
+            unsafe {
+                let surface = &app.render.bar_surface;
+                if save_bmp_region(&bar_file, surface.bits, (surface.width * 4) as usize, w, h) {
+                    outln!("wrote {bar_file}");
+                }
+            }
+        }
     }
 }
 
 /// Time the per-second sample and paint paths without a window.
 pub fn bench(iterations: usize) {
-    let gdi = unsafe { Gdi::new() };
-    let mut app = synthetic_app(true, &gdi);
+    let Some(render) = (unsafe { Renderer::new(1.0) }) else {
+        errln!("could not create the bench surface");
+        return;
+    };
+    let mut app = synthetic_app(true, render);
     let start = std::time::Instant::now();
     for _ in 0..iterations {
         app.sample();
@@ -1634,87 +1945,24 @@ pub fn bench(iterations: usize) {
     }
     let read_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
 
-    unsafe {
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: POPUP_W,
-            biHeight: -POPUP_H,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-        let mut bits: *mut core::ffi::c_void = null_mut();
-        let screen = GetDC(null_mut());
-        let dib = CreateDIBSection(screen, &bmi, 0, &mut bits, null_mut(), 0);
-        ReleaseDC(null_mut(), screen);
-        if dib.is_null() || bits.is_null() {
-            errln!("could not create the bench surface");
-            gdi.destroy();
-            return;
-        }
-        let hdc = CreateCompatibleDC(null_mut());
-        let old = SelectObject(hdc, dib as HGDIOBJ);
-
-        let start = std::time::Instant::now();
-        for _ in 0..iterations {
-            paint_popup_inner(hdc, &mut app);
-        }
-        let paint_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
-
-        // Taskbar indicator paint cost.
-        app.bar_text = app.bar_label();
-        let bar_w = measure_bar_width(hdc, &app, &app.bar_text).max(BAR_H);
-        app.bar_width = bar_w;
-        let mut bbmi: BITMAPINFO = std::mem::zeroed();
-        bbmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: bar_w,
-            biHeight: -BAR_H,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-        let mut bbits: *mut core::ffi::c_void = null_mut();
-        let bs = GetDC(null_mut());
-        let bdib = CreateDIBSection(bs, &bbmi, 0, &mut bbits, null_mut(), 0);
-        ReleaseDC(null_mut(), bs);
-        let mut bar_ns = 0.0;
-        if !bdib.is_null() && !bbits.is_null() {
-            let bhdc = CreateCompatibleDC(null_mut());
-            if !bhdc.is_null() {
-                let bold = SelectObject(bhdc, bdib as HGDIOBJ);
-                let start = std::time::Instant::now();
-                for _ in 0..iterations {
-                    paint_bar_inner(bhdc, &app);
-                }
-                bar_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
-                SelectObject(bhdc, bold);
-                DeleteDC(bhdc);
-            }
-            DeleteObject(bdib as HGDIOBJ);
-        }
-
-        SelectObject(hdc, old);
-        DeleteObject(dib as HGDIOBJ);
-        DeleteDC(hdc);
-        gdi.destroy();
-
-        outln!("sample: {:.0} ns/call", sample_ns);
-        outln!("  of which read_interfaces: {:.0} ns/call", read_ns);
-        outln!("bar:    {:.0} ns/call", bar_ns);
-        outln!("paint:  {:.0} ns/call", paint_ns);
+    let start = std::time::Instant::now();
+    for _ in 0..iterations {
+        app.render_popup();
     }
+    let paint_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
+
+    let text = app.bar_label();
+    let icon = app.link_icon();
+    let start = std::time::Instant::now();
+    for _ in 0..iterations {
+        let _ = unsafe { app.render.render_bar(&text, icon, true, false) };
+    }
+    let bar_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
+
+    outln!("sample: {:.0} ns/call", sample_ns);
+    outln!("  of which read_interfaces: {:.0} ns/call", read_ns);
+    outln!("bar:    {:.0} ns/call", bar_ns);
+    outln!("paint:  {:.0} ns/call", paint_ns);
 }
 
 // ---- startup -------------------------------------------------------------
@@ -1810,10 +2058,10 @@ pub fn run() {
             return;
         }
 
-        // Taskbar indicator window.
+        // Taskbar indicator window (per-pixel-alpha layered pill).
         let bar_class = wide("NetrBarWindow");
         let wc_bar = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: 0,
             lpfnWndProc: Some(bar_wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -1827,13 +2075,13 @@ pub fn run() {
         RegisterClassW(&wc_bar);
 
         let bar = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             bar_class.as_ptr(),
             wide("Netr").as_ptr(),
             WS_POPUP,
             0,
             0,
-            200,
+            10,
             BAR_H,
             null_mut(),
             null_mut(),
@@ -1841,10 +2089,10 @@ pub fn run() {
             null(),
         );
 
-        // Popup window.
+        // Popup window (per-pixel-alpha layered card with a soft shadow).
         let popup_class = wide("NetrPopup");
         let wc_popup = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: 0,
             lpfnWndProc: Some(popup_wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -1858,7 +2106,7 @@ pub fn run() {
         RegisterClassW(&wc_popup);
 
         let popup = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             popup_class.as_ptr(),
             wide("Netr").as_ptr(),
             WS_POPUP,
@@ -1875,12 +2123,26 @@ pub fn run() {
         let taskbar_created = RegisterWindowMessageW(wide(TASKBAR_CREATED).as_ptr());
         TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Relaxed);
 
-        // GDI objects for the popup and indicator, created once for the life
-        // of the process.
-        let gdi = Gdi::new();
+        // Renderer surfaces/fonts live for the life of the process and are
+        // rebuilt only if the DPI scale changes.
+        let dpi = GetDpiForSystem();
+        let scale = if dpi == 0 {
+            1.0
+        } else {
+            (dpi as f32 / 96.0).clamp(0.75, 4.0)
+        };
+        let Some(render) = Renderer::new(scale) else {
+            errln!("could not create the render surfaces");
+            DestroyWindow(popup);
+            DestroyWindow(bar);
+            DestroyWindow(hwnd);
+            CloseHandle(mutex);
+            return;
+        };
 
         let autostart = startup::is_enabled();
         let mut app = App {
+            hwnd,
             popup,
             bar,
             samples: Vec::new(),
@@ -1894,35 +2156,10 @@ pub fn run() {
             settings: settings::load(),
             bar_text: String::new(),
             bar_width: 0,
-            bar_key: (false, 0, 0, false, false),
+            bar_key: (false, 0, 0, false, false, 0, false),
             bar_light: taskbar_is_light(),
             bar_shown: false,
-            font_title: gdi.font_title,
-            font_value: gdi.font_value,
-            font_body: gdi.font_body,
-            font_small: gdi.font_small,
-            font_panel: gdi.font_panel,
-            pen_rx: gdi.pen_rx,
-            pen_tx: gdi.pen_tx,
-            pen_sep: gdi.pen_sep,
-            bg_brush: gdi.bg_brush,
-            brush_switch_on: gdi.brush_switch_on,
-            brush_switch_off: gdi.brush_switch_off,
-            brush_knob: gdi.brush_knob,
-            brush_green: gdi.brush_green,
-            brush_red: gdi.brush_red,
-            brush_bar_dark: gdi.brush_bar_dark,
-            brush_bar_light: gdi.brush_bar_light,
-            pen_bar_border_dark: gdi.pen_bar_border_dark,
-            pen_bar_border_light: gdi.pen_bar_border_light,
-            pen_icon_dark_fg: gdi.pen_icon_dark_fg,
-            pen_icon_dark_red: gdi.pen_icon_dark_red,
-            pen_icon_light_fg: gdi.pen_icon_light_fg,
-            pen_icon_light_red: gdi.pen_icon_light_red,
-            brush_icon_dark_fg: gdi.brush_icon_dark_fg,
-            brush_icon_dark_red: gdi.brush_icon_dark_red,
-            brush_icon_light_fg: gdi.brush_icon_light_fg,
-            brush_icon_light_red: gdi.brush_icon_light_red,
+            render,
             graph_rx: Vec::with_capacity(64),
             graph_tx: Vec::with_capacity(64),
         };
@@ -1930,41 +2167,23 @@ pub fn run() {
         app.refresh_bar(true);
         (*APP.0.get()) = Some(app);
 
-        // Adopt the autostart entry if it points at an older copy of the exe.
-        if let Ok(exe) = std::env::current_exe() {
-            let path = exe.display().to_string();
-            if startup::is_enabled() && !startup::points_at(&path) {
-                startup::set_enabled(true);
-            }
+        // If autostart is on, always refresh the Run entry to point at this
+        // executable: after an update or move the new copy claims startup
+        // without the user having to toggle it again.
+        if autostart {
+            startup::set_enabled(true);
         }
 
         SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if msg.message == WM_COMMAND {
-                match msg.wParam & 0xFFFF {
-                    ID_AUTOSTART => {
-                        with_app(|app| {
-                            let enabled = !app.autostart;
-                            if startup::set_enabled(enabled) {
-                                app.autostart = enabled;
-                            }
-                        });
-                        continue;
-                    }
-                    ID_EXIT => {
-                        DestroyWindow(hwnd);
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        // Tear down: kill the timer and destroy the windows.
+        // Tear down: kill the timer and destroy the windows. Dropping App
+        // releases the GDI surfaces and fonts.
         KillTimer(hwnd, TIMER_REFRESH);
         if !bar.is_null() {
             DestroyWindow(bar);
@@ -1973,7 +2192,6 @@ pub fn run() {
             DestroyWindow(popup);
         }
         (*APP.0.get()) = None;
-        gdi.destroy();
         CloseHandle(mutex);
     }
 }

@@ -8,13 +8,15 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APPROVED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 const VALUE_NAME: &str = "Netr";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -24,17 +26,10 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn open_run_key(access: u32) -> Option<HKEY> {
+fn open_key(path: &str, access: u32) -> Option<HKEY> {
     let mut hkey: HKEY = std::ptr::null_mut();
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            wide(RUN_KEY).as_ptr(),
-            0,
-            access,
-            &mut hkey,
-        )
-    };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, access, &mut hkey) };
     if status == ERROR_SUCCESS {
         Some(hkey)
     } else {
@@ -44,7 +39,7 @@ fn open_run_key(access: u32) -> Option<HKEY> {
 
 /// Is Netr registered to start with Windows?
 pub fn is_enabled() -> bool {
-    let Some(hkey) = open_run_key(KEY_QUERY_VALUE) else {
+    let Some(hkey) = open_key(RUN_KEY, KEY_QUERY_VALUE) else {
         return false;
     };
     let mut size: u32 = 0;
@@ -62,60 +57,42 @@ pub fn is_enabled() -> bool {
     status == ERROR_SUCCESS && size > 0
 }
 
-/// Does the Run entry already point at this executable?
-///
-/// A new build dropped over the old one keeps autostart on: the first run of
-/// the new copy claims the entry so the next login starts it, not the old one.
-pub fn points_at(exe: &str) -> bool {
-    let Some(hkey) = open_run_key(KEY_QUERY_VALUE) else {
-        return false;
-    };
-    let mut size: u32 = 0;
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            wide(VALUE_NAME).as_ptr(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
+/// Delete a value from a key. A missing key or value already means "off".
+fn delete_value(path: &str, name: &str) -> bool {
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let open = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(path).as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
         )
     };
-    if status != ERROR_SUCCESS || size == 0 {
-        unsafe { RegCloseKey(hkey) };
+    if open == ERROR_FILE_NOT_FOUND {
+        return true;
+    }
+    if open != ERROR_SUCCESS {
         return false;
     }
-    let mut buf = vec![0u16; (size as usize / 2) + 1];
-    let mut len = size;
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            wide(VALUE_NAME).as_ptr(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            buf.as_mut_ptr() as *mut u8,
-            &mut len,
-        )
-    };
+    let status = unsafe { RegDeleteValueW(hkey, wide(name).as_ptr()) };
     unsafe { RegCloseKey(hkey) };
-    if status != ERROR_SUCCESS {
-        return false;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let stored = String::from_utf16_lossy(&buf[..end]);
-    let stored = stored.trim().trim_matches('"');
-    stored.eq_ignore_ascii_case(exe)
+    status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
 }
 
 /// Register (or unregister) Netr for the current user.
+///
+/// Enabling always rewrites the Run value with the current executable path, so
+/// an updated or moved copy claims the entry on its next launch without the
+/// user having to toggle the switch again. The StartupApproved value is
+/// cleared in both directions so a previously disabled entry in Task Manager
+/// cannot override what Netr just set.
 pub fn set_enabled(enabled: bool) -> bool {
+    // Forget any Task Manager enable/disable state for this entry.
+    let _ = delete_value(APPROVED_KEY, VALUE_NAME);
+
     if !enabled {
-        let Some(hkey) = open_run_key(KEY_SET_VALUE) else {
-            return true;
-        };
-        let status = unsafe { RegDeleteValueW(hkey, wide(VALUE_NAME).as_ptr()) };
-        unsafe { RegCloseKey(hkey) };
-        return status == ERROR_SUCCESS;
+        return delete_value(RUN_KEY, VALUE_NAME);
     }
 
     let exe = match std::env::current_exe() {

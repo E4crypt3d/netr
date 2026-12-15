@@ -4,4 +4,5 @@
 //! math, state resolution, formatting and history are plain Rust with no
 //! Windows dependency, so `cargo test --lib` runs on any platform.
 
+pub mod canvas;
 pub mod core;
