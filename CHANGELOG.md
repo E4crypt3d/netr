@@ -2,7 +2,27 @@
 
 Everything that changed in Netr, newest first.
 
-## Unreleased
+## 0.3.2 - 15 December 2026
+
+### Changed
+
+- **The Windows taskbar indicator now reads like the taskbar itself.** The
+  download and upload rates are stacked one above the other (download on top,
+  upload below) instead of running as one long strip, which keeps the
+  indicator compact and out of the way of its neighbours. The coloured pill
+  background is gone: the link-state icon and the rates sit directly on the
+  taskbar in the Windows system UI font at the clock's size and weight, so the
+  indicator no longer looks foreign or covers the tray, the battery widget or
+  the running-app buttons.
+- **The indicator holds one steady width.** The label slot is measured from the
+  widest common rate and only ever grows, so the digits ticking over every
+  second can no longer make the indicator twitch or shove its neighbours
+  around.
+- **The taskbar text is smooth again.** It is drawn with ClearType at the
+  clock's size and the subpixel channels are averaged back to plain coverage,
+  which keeps the smooth glyph outlines without the orange/blue fringe ClearType
+  leaves on a transparent surface.
+- **The popup's text is crisp ClearType again**, matching the rest of Windows.
 
 ### New
 
@@ -14,6 +34,11 @@ Everything that changed in Netr, newest first.
 
 ### Fixed
 
+- **The taskbar indicator is easy to click again.** Windows hit-tests a
+  layered window per pixel by alpha, so once the pill's background was removed
+  only the glyphs and the icon caught clicks. Every pixel in the indicator now
+  carries a floor of one alpha step, which is invisible but makes the whole
+  indicator a click target.
 - **The taskbar indicator no longer disappears behind the Windows 11
   taskbar.** Explorer's taskbar XAML islands can be raised above a topmost
   window, which left the pill invisible while it still reported itself

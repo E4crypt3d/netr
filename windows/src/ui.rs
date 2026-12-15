@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use netr::canvas::{ink, rounded_coverage, seal, Canvas, Ink, RectF};
 use netr::core::{
-    format_rate, panel_text_with, primary_interface, rates_between_into, resolve_state,
-    session_label, totals, Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
+    format_rate, primary_interface, rates_between_into, resolve_state, session_label, totals,
+    Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
 };
 
 use crate::{identity, net, settings, startup};
@@ -36,9 +36,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
     GetStockObject, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -53,7 +54,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos, GetDesktopWindow, GetMessageW,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos,
+    GetDesktopWindow, GetMessageW,
     GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
@@ -64,7 +66,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WS_POPUP, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
 };
 
 macro_rules! outln {
@@ -94,11 +96,15 @@ const REFRESH_MS: u32 = 1_000;
 
 // Taskbar indicator geometry, in logical pixels at 96 DPI.
 const BAR_H: i32 = 32;
-const BAR_PAD_X: i32 = 12;
+const BAR_PAD_X: i32 = 8;
 const BAR_ICON: i32 = 16;
-const BAR_GAP: i32 = 6;
+const BAR_GAP: i32 = 5;
 /// Widest pill surface kept allocated; actual pills are narrower and share it.
 const BAR_MAX_W: i32 = 360;
+/// A fixed-width text slot: reserving room for the widest common label keeps
+/// the indicator one steady width, so the digits changing every second cannot
+/// make it twitch or shove its neighbours around.
+const BAR_LINE_SLOT: &str = "↓ 999 KB/s";
 
 // Popup layout shared by painting and hit-testing, in logical pixels.
 const POPUP_W: i32 = 360;
@@ -145,11 +151,7 @@ const C_SWITCH_OFF: Ink = ink(255, 255, 255).alpha(0.16);
 const C_KNOB: Ink = ink(246, 245, 244);
 const C_SHADE: Ink = ink(0, 0, 0);
 
-// Taskbar pill palettes.
-const C_BAR_DARK: Ink = ink(43, 43, 43);
-const C_BAR_LIGHT: Ink = ink(228, 228, 228);
-const C_BAR_BORDER_DARK: Ink = ink(72, 72, 72);
-const C_BAR_BORDER_LIGHT: Ink = ink(196, 196, 196);
+// Taskbar indicator palettes, taken from the taskbar's own light/dark theme.
 const C_FG_LIGHT: Ink = ink(31, 31, 31);
 const C_RED_LIGHT: Ink = ink(207, 34, 46);
 
@@ -328,12 +330,39 @@ struct Fonts {
     panel: HFONT,
 }
 
-/// A Segoe UI face at a logical size, in device pixels once `scale` is
-/// applied. Negative height means character height (not cell height), which
-/// keeps the layout stable across fractional DPI scales; ClearType keeps text
-/// as sharp as the rest of Windows.
-fn make_font(size: f32, weight: u32) -> HFONT {
-    let name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+/// Face name of the Windows system UI font, read from the current theme.
+/// The taskbar clock and the menus use this face, so taking it from the
+/// system instead of hard-coding one keeps the indicator's text native.
+unsafe fn system_ui_face() -> Vec<u16> {
+    let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
+    ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    if SystemParametersInfoW(
+        SPI_GETNONCLIENTMETRICS,
+        ncm.cbSize,
+        &mut ncm as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void,
+        0,
+    ) == 0
+    {
+        return "Segoe UI".encode_utf16().collect();
+    }
+    let lf = &ncm.lfMessageFont;
+    let len = lf
+        .lfFaceName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(lf.lfFaceName.len());
+    if len == 0 {
+        return "Segoe UI".encode_utf16().collect();
+    }
+    lf.lfFaceName[..len].to_vec()
+}
+
+/// A face at a logical size, in device pixels once `scale` is applied.
+/// Negative height means character height (not cell height), which keeps the
+/// layout stable across fractional DPI scales.
+fn make_font(face: &[u16], size: f32, weight: u32, quality: u32) -> HFONT {
+    let mut name: Vec<u16> = face.to_vec();
+    name.push(0);
     unsafe {
         CreateFontW(
             -(size.max(1.0).round() as i32),
@@ -347,7 +376,7 @@ fn make_font(size: f32, weight: u32) -> HFONT {
             DEFAULT_CHARSET as u32,
             OUT_TT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
+            quality,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
             name.as_ptr(),
         )
@@ -356,12 +385,24 @@ fn make_font(size: f32, weight: u32) -> HFONT {
 
 impl Fonts {
     unsafe fn new(scale: f32) -> Self {
+        let face = system_ui_face();
+        // The popup card is opaque, so ClearType is correct there: it is what
+        // Windows itself uses and it keeps small text crisp.
+        //
+        // The taskbar label is different. It sits on a transparent layered
+        // surface, so its subpixel fringes cannot be composited away. It is
+        // still drawn with ClearType, because GDI's grayscale antialiaser
+        // produces chunky, broken-looking glyphs at 10-11px; the subpixel
+        // channels are averaged back to plain coverage in `render_bar`
+        // instead, which keeps the smooth outlines without the colour fringe.
         Self {
-            title: make_font(16.0 * scale, FW_SEMIBOLD),
-            value: make_font(21.0 * scale, FW_SEMIBOLD),
-            body: make_font(13.0 * scale, 400),
-            small: make_font(11.5 * scale, 400),
-            panel: make_font(13.0 * scale, FW_SEMIBOLD),
+            title: make_font(&face, 16.0 * scale, FW_SEMIBOLD, CLEARTYPE_QUALITY as u32),
+            value: make_font(&face, 21.0 * scale, FW_SEMIBOLD, CLEARTYPE_QUALITY as u32),
+            body: make_font(&face, 13.0 * scale, FW_NORMAL, CLEARTYPE_QUALITY as u32),
+            small: make_font(&face, 11.5 * scale, FW_NORMAL, CLEARTYPE_QUALITY as u32),
+            // The taskbar label matches the clock: the system face at the
+            // clock's size and weight.
+            panel: make_font(&face, 11.0 * scale, FW_NORMAL, CLEARTYPE_QUALITY as u32),
         }
     }
 
@@ -502,6 +543,10 @@ struct Renderer {
     margin_bottom: i32,
     /// Static sealed background (shadow, card body, border) reused each frame.
     base: Vec<u8>,
+    /// Widest taskbar label measured so far. The indicator's text slot only
+    /// grows, so a rate ticking down to a shorter string cannot pull it
+    /// sideways.
+    bar_slot: i32,
     /// Clickable switch rows in popup client coordinates.
     hits: Vec<(usize, RECT)>,
 }
@@ -538,6 +583,7 @@ impl Renderer {
             margin_top,
             margin_bottom,
             base: Vec::new(),
+            bar_slot: 0,
             hits: Vec::new(),
         };
         renderer.build_popup_base();
@@ -642,16 +688,19 @@ impl Renderer {
             self.margin_x = margin_x;
             self.margin_top = margin_top;
             self.margin_bottom = margin_bottom;
+            self.bar_slot = 0;
             self.hits.clear();
             self.build_popup_base();
             true
         }
     }
 
-    /// Render the taskbar pill. Returns its device width and height.
+    /// Render the taskbar indicator: the link-state icon and the two rate
+    /// lines stacked one above the other, drawn straight onto the taskbar with
+    /// no plate of its own. Returns its device width and height.
     unsafe fn render_bar(
         &mut self,
-        text: &str,
+        lines: (&str, &str),
         icon: LinkIcon,
         online: bool,
         light: bool,
@@ -666,29 +715,38 @@ impl Renderer {
         let pad_x = (BAR_PAD_X as f32 * scale).round() as i32;
         let icon_sz = (BAR_ICON as f32 * scale).round() as i32;
         let gap = (BAR_GAP as f32 * scale).round() as i32;
-        let tw = if text.is_empty() {
+        let (top_line, bottom_line) = lines;
+        // The label slot only ever grows: it starts at the widest common
+        // label and widens if a wider one turns up, so the indicator never
+        // shrinks and the digits ticking over every second cannot make it
+        // twitch or shove its neighbours around.
+        let tw = if top_line.is_empty() && bottom_line.is_empty() {
             0
         } else {
-            measure_text(hdc, self.fonts.panel, text)
+            if self.bar_slot == 0 {
+                self.bar_slot = measure_text(hdc, self.fonts.panel, BAR_LINE_SLOT);
+            }
+            let need = measure_text(hdc, self.fonts.panel, top_line)
+                .max(measure_text(hdc, self.fonts.panel, bottom_line));
+            if need > self.bar_slot {
+                self.bar_slot = need;
+            }
+            self.bar_slot
         };
-        let width = (pad_x * 2 + icon_sz + if text.is_empty() { 0 } else { gap + tw })
+        let width = (pad_x * 2 + icon_sz + if tw > 0 { gap + tw } else { 0 })
             .max(h)
             .min(surf_w);
-        let (bg, border, fg) = if light {
-            (
-                C_BAR_LIGHT,
-                C_BAR_BORDER_LIGHT,
-                if online { C_FG_LIGHT } else { C_RED_LIGHT },
-            )
+        let fg = if light {
+            if online {
+                C_FG_LIGHT
+            } else {
+                C_RED_LIGHT
+            }
+        } else if online {
+            C_TITLE
         } else {
-            (
-                C_BAR_DARK,
-                C_BAR_BORDER_DARK,
-                if online { C_TITLE } else { C_RED },
-            )
+            C_RED
         };
-        let radius = h as f32 / 2.0;
-        let pill = RectF::new(0.0, 0.0, width as f32, h as f32);
         let icon_x = pad_x as f32;
         let icon_y = (h - icon_sz) as f32 / 2.0;
         let bits_len = (surf_w * h * 4) as usize;
@@ -696,35 +754,129 @@ impl Renderer {
         {
             let bits = std::slice::from_raw_parts_mut(self.bar_surface.bits, bits_len);
             let mut canvas = Canvas::new(bits, surf_w, h, 0, 0);
-            canvas.fill_round_rect(pill, radius, bg);
-            canvas.stroke_round_rect(pill, radius, (1.0 * scale).max(1.0), border);
             draw_link_icon(&mut canvas, icon, icon_x, icon_y, scale, fg);
         }
 
+        // No plate: the icon and the label sit directly on the taskbar, so the
+        // indicator matches the clock and its neighbours instead of standing
+        // out as a coloured box. The mask stays empty, and `seal` premultiplies
+        // the icon's own alpha.
         self.bar_surface.mask.fill(0);
-        {
-            let mask = &mut self.bar_surface.mask;
-            for y in 0..h {
-                for x in 0..width {
-                    let coverage = rounded_coverage(x as f32, y as f32, pill, radius);
-                    mask[(y * surf_w + x) as usize] = (coverage * 255.0).round() as u8;
-                }
-            }
-        }
-
-        if !text.is_empty() {
-            let rect = RECT {
-                left: pad_x + icon_sz + gap,
-                top: 0,
-                right: width - pad_x,
-                bottom: h,
-            };
-            draw_text(hdc, self.fonts.panel, fg, text, rect, DT_LEFT);
-        }
-
         {
             let bits = std::slice::from_raw_parts_mut(self.bar_surface.bits, bits_len);
             seal(bits, &self.bar_surface.mask);
+        }
+
+        if tw > 0 {
+            let text_left = pad_x + icon_sz + gap;
+            let text_right = text_left + tw;
+            // Download over upload, each line centred in its half of the bar.
+            // That is the clock's time-over-date rhythm, so the two rates read
+            // as one compact block instead of a long strip that shoves its
+            // neighbours around. A single line (Offline) centres in the bar.
+            let mut rects = [RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }; 2];
+            let mut labels: [&str; 2] = ["", ""];
+            let n;
+            if !top_line.is_empty() && !bottom_line.is_empty() {
+                rects[0] = RECT {
+                    left: text_left,
+                    top: 0,
+                    right: text_right,
+                    bottom: h / 2,
+                };
+                labels[0] = top_line;
+                rects[1] = RECT {
+                    left: text_left,
+                    top: h / 2,
+                    right: text_right,
+                    bottom: h,
+                };
+                labels[1] = bottom_line;
+                n = 2;
+            } else {
+                rects[0] = RECT {
+                    left: text_left,
+                    top: 0,
+                    right: text_right,
+                    bottom: h,
+                };
+                labels[0] = if top_line.is_empty() {
+                    bottom_line
+                } else {
+                    top_line
+                };
+                n = 1;
+            }
+            // GDI writes glyph coverage into the colour bytes but stamps the
+            // alpha byte opaque across the whole text rect, which would paint
+            // an opaque box over the taskbar. ClearType splits coverage across
+            // the R/G/B subpixels, so averaging the three channels (each
+            // measured against its own ink component) recovers plain coverage:
+            // the smooth outlines of ClearType without its colour fringe. The
+            // colour bytes are then rewritten premultiplied so the glyphs stay
+            // neutral on the transparent surface.
+            let ink = [
+                fg.rgb[0].max(1) as f32,
+                fg.rgb[1].max(1) as f32,
+                fg.rgb[2].max(1) as f32,
+            ];
+            for k in 0..n {
+                let rect = rects[k];
+                draw_text(hdc, self.fonts.panel, fg, labels[k], rect, DT_LEFT);
+                let bits = std::slice::from_raw_parts_mut(self.bar_surface.bits, bits_len);
+                let x0 = rect.left.max(0) as usize;
+                let x1 = rect.right.min(surf_w) as usize;
+                let y0 = rect.top.max(0) as usize;
+                let y1 = rect.bottom.min(h) as usize;
+                for y in y0..y1 {
+                    let row = y * surf_w as usize;
+                    for x in x0..x1 {
+                        let i = (row + x) * 4;
+                        let px = &mut bits[i..i + 4];
+                        let cov = ((px[2] as f32 / ink[0])
+                            + (px[1] as f32 / ink[1])
+                            + (px[0] as f32 / ink[2]))
+                            / 3.0;
+                        let cov = cov.clamp(0.0, 1.0);
+                        if cov <= 0.0 {
+                            px[0] = 0;
+                            px[1] = 0;
+                            px[2] = 0;
+                            px[3] = 0;
+                        } else {
+                            px[0] = (fg.rgb[2] as f32 * cov).round() as u8;
+                            px[1] = (fg.rgb[1] as f32 * cov).round() as u8;
+                            px[2] = (fg.rgb[0] as f32 * cov).round() as u8;
+                            px[3] = (cov * 255.0).round() as u8;
+                        }
+                    }
+                }
+            }
+        }
+        // Windows hit-tests a layered window per pixel by alpha: a pixel with
+        // zero alpha is click-through. The indicator has no plate, so most of
+        // its rect is empty and only the glyphs and icon caught clicks. Give
+        // every pixel in the visible rect a floor of one alpha step (1/255 of
+        // black, invisible) so the whole indicator is a click target.
+        {
+            let bits = std::slice::from_raw_parts_mut(self.bar_surface.bits, bits_len);
+            for y in 0..h as usize {
+                let row = y * surf_w as usize;
+                for x in 0..width as usize {
+                    let i = (row + x) * 4;
+                    if bits[i + 3] == 0 {
+                        bits[i] = 0;
+                        bits[i + 1] = 0;
+                        bits[i + 2] = 0;
+                        bits[i + 3] = 1;
+                    }
+                }
+            }
         }
         Some((width, h))
     }
@@ -1240,13 +1392,21 @@ impl App {
         }
     }
 
-    fn bar_label(&self) -> String {
-        panel_text_with(
-            self.state == Connectivity::Online,
-            self.total.rx,
-            self.total.tx,
-            self.settings.use_bits,
-            self.settings.show_panel_rates,
+    /// The two taskbar rate lines: download over upload, matching the
+    /// clock's time-over-date stack. Offline shows one line; hidden panel
+    /// rates show none.
+    fn bar_lines(&self) -> (String, String) {
+        let online = self.state == Connectivity::Online;
+        if !online {
+            return ("Offline".to_string(), String::new());
+        }
+        if !self.settings.show_panel_rates {
+            return (String::new(), String::new());
+        }
+        let bits = self.settings.use_bits;
+        (
+            format!("↓ {}", format_rate(self.total.rx, bits)),
+            format!("↑ {}", format_rate(self.total.tx, bits)),
         )
     }
 
@@ -1273,8 +1433,9 @@ impl App {
         if !force && self.bar_width > 0 && self.bar_key == key {
             return;
         }
-        let text = self.bar_label();
-        let Some((width, height)) = (unsafe { self.render.render_bar(&text, icon, online, light) })
+        let (top, bottom) = self.bar_lines();
+        let Some((width, height)) =
+            (unsafe { self.render.render_bar((&top, &bottom), icon, online, light) })
         else {
             return;
         };
@@ -1289,7 +1450,7 @@ impl App {
             self.bar_shown = true;
         }
         ensure_above_taskbar(bar);
-        self.bar_text = text;
+        self.bar_text = format!("{top} {bottom}");
         self.bar_width = width;
         self.bar_key = key;
     }
@@ -1523,9 +1684,11 @@ unsafe fn taskbar_window() -> (HWND, Option<RECT>) {
     }
 }
 
-/// Dock the pill inside the taskbar just left of the notification area (or
-/// above the clock on a vertical taskbar). Falls back to the bottom-right of
-/// the screen when no taskbar is found.
+/// Dock the indicator inside the taskbar just left of the notification area
+/// (or above the clock on a vertical taskbar). It never overlaps a visible
+/// taskbar child, so it cannot cover the tray, the battery widget or the
+/// running-app buttons. Falls back to the bottom-right of the screen when no
+/// taskbar is found.
 unsafe fn bar_origin(bar: HWND, width: i32, height: i32, scale: f32) -> (i32, i32) {
     let s = |v: f32| (v * scale).round() as i32;
     let _ = bar;
@@ -1534,15 +1697,39 @@ unsafe fn bar_origin(bar: HWND, width: i32, height: i32, scale: f32) -> (i32, i3
         let tb_w = tb.right - tb.left;
         let tb_h = tb.bottom - tb.top;
         if tb_w >= tb_h {
+            // Left edge of the right-hand cluster: the notification area and
+            // any widget sitting beside it (battery, weather, ...). Docking
+            // left of that keeps the indicator clear of every one of them.
+            let mut edge = tb.right - s(190.0);
             let tray_class = wide("TrayNotifyWnd");
             let tray = FindWindowExW(taskbar, null_mut(), tray_class.as_ptr(), null());
-            let mut right = tb.right - s(190.0) - width;
             if !tray.is_null() {
                 let mut tr: RECT = std::mem::zeroed();
                 if GetWindowRect(tray, &mut tr) != 0 {
-                    right = tr.left - width - s(6.0);
+                    edge = tr.left;
                 }
             }
+            let mid = tb.left + tb_w / 2;
+            let mut child: HWND = null_mut();
+            loop {
+                child = FindWindowExW(taskbar, child, null(), null());
+                if child.is_null() {
+                    break;
+                }
+                if IsWindowVisible(child) == 0 {
+                    continue;
+                }
+                let mut cr: RECT = std::mem::zeroed();
+                if GetWindowRect(child, &mut cr) == 0 || cr.right - cr.left < 2 {
+                    continue;
+                }
+                // Only the right-hand cluster counts: the app buttons and the
+                // start button live on the left half and must not push us.
+                if cr.left > mid && cr.left < edge {
+                    edge = cr.left;
+                }
+            }
+            let right = edge - width - s(6.0);
             let x = right.clamp(
                 tb.left + s(4.0),
                 (tb.right - width - s(4.0)).max(tb.left + s(4.0)),
@@ -2015,10 +2202,12 @@ pub fn preview(path: &str) {
             }
         }
 
-        let text = app.bar_label();
+        let (top, bottom) = app.bar_lines();
         let icon = app.link_icon();
         let online_now = app.state == Connectivity::Online;
-        if let Some((w, h)) = unsafe { app.render.render_bar(&text, icon, online_now, false) } {
+        if let Some((w, h)) =
+            unsafe { app.render.render_bar((&top, &bottom), icon, online_now, false) }
+        {
             let bar_file = format!("{stem}-bar{suffix}.bmp");
             unsafe {
                 let surface = &app.render.bar_surface;
@@ -2056,11 +2245,11 @@ pub fn bench(iterations: usize) {
     }
     let paint_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
 
-    let text = app.bar_label();
+    let (top, bottom) = app.bar_lines();
     let icon = app.link_icon();
     let start = std::time::Instant::now();
     for _ in 0..iterations {
-        let _ = unsafe { app.render.render_bar(&text, icon, true, false) };
+        let _ = unsafe { app.render.render_bar((&top, &bottom), icon, true, false) };
     }
     let bar_ns = start.elapsed().as_nanos() as f64 / iterations as f64;
 

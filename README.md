@@ -34,7 +34,7 @@ WebView, no shared GUI framework and no background service.
 
 ![Netr on GNOME Shell](docs/screenshots/gnome.png)
 
-**Windows 11** — GNOME-style indicator on the taskbar, popup on click:
+**Windows 11** — rates stacked on the taskbar indicator, popup on click:
 
 ![Netr on Windows 11](docs/screenshots/windows.png)
 
@@ -46,7 +46,7 @@ WebView, no shared GUI framework and no background service.
 
 | | |
 |---|---|
-| **Speed at a glance** | Live rates without opening anything: GNOME top bar, a GNOME-style taskbar indicator on Windows, and in the macOS menu bar. |
+| **Speed at a glance** | Live rates without opening anything: GNOME top bar, a taskbar indicator on Windows, and in the macOS menu bar. |
 | **Per-interface rates** | Live download and upload speeds for every active network interface. |
 | **Link type detection** | Wi-Fi, Ethernet and VPN interfaces are labelled automatically. |
 | **Honest offline state** | Shows `Offline` when nothing can reach the network instead of a stale zero. |
@@ -98,9 +98,11 @@ distributions).
    - `netr-windows-aarch64.exe` for ARM64 devices.
 3. Run the `.exe`. There is no installer and no admin prompt.
 
-Netr appears on the taskbar as a GNOME-style pill with a link-state icon and
-the live rates, so you can read the speed without clicking, and it never opens
-a console window. Left-click the indicator for the popup, which has a
+Netr appears on the taskbar as a link-state icon with the live download and
+upload rates stacked beside it, drawn in the Windows system UI font at the same
+size as the clock, so it reads as part of the taskbar rather than a widget on
+top of it. You can read the speed without clicking, and it never opens a
+console window. Left-click the indicator for the popup, which has a
 **Start with Windows** switch; right-click for **Start with Windows** or
 **Exit** as well.
 
@@ -152,8 +154,10 @@ All artifacts are attached to every release:
 ## Using Netr
 
 - The panel, taskbar or menu bar shows the current download and upload rates
-  with a link-state icon. On Windows this is a GNOME-style pill docked on the
-  taskbar. When nothing can reach the network it shows `Offline`.
+  with a link-state icon. On Windows the two rates are stacked (download over
+  upload) next to the icon, in the taskbar's own font and size, and the
+  indicator keeps a steady width so the changing digits never make it twitch.
+  When nothing can reach the network it shows `Offline`.
 - Open the popup to see download and upload totals, a 60-second traffic graph,
   and one row per interface. Each row shows the interface kind (Wi-Fi, Ethernet
   or VPN), its link state and its current rates.
