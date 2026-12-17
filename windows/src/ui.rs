@@ -35,11 +35,11 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
-    GetStockObject, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
-    HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -54,19 +54,19 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowExW, FindWindowW, GetCursorPos,
-    GetDesktopWindow, GetMessageW,
-    GetSystemMetrics, GetWindow, GetWindowRect, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_REORDER, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_RIGHTBUTTON, ULW_ALPHA, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
+    DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetDesktopWindow,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, EVENT_OBJECT_REORDER, GWL_STYLE, HWND_TOPMOST, IDC_ARROW,
+    MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, NONCLIENTMETRICSW, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, ULW_ALPHA,
+    WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 macro_rules! outln {
@@ -1346,6 +1346,9 @@ struct App {
     bar_key: BarKey,
     bar_light: bool,
     bar_shown: bool,
+    // False while a fullscreen app (or hidden taskbar) owns the screen, so
+    // repaints never bring the pill back over a game.
+    bar_allowed: bool,
     render: Renderer,
     // Scratch buffers reused by the graph draw, so painting allocates nothing.
     graph_rx: Vec<f64>,
@@ -1445,42 +1448,51 @@ impl App {
         if !ok {
             return;
         }
-        if !self.bar_shown {
+        if !self.bar_shown && self.bar_allowed {
             unsafe { ShowWindow(bar, SW_SHOWNOACTIVATE) };
             self.bar_shown = true;
         }
-        ensure_above_taskbar(bar);
+        if self.bar_shown {
+            ensure_above_taskbar(bar);
+        }
         self.bar_text = format!("{top} {bottom}");
         self.bar_width = width;
         self.bar_key = key;
     }
 
-    /// Hide the indicator when the taskbar itself is hidden or slid off-screen
-    /// (fullscreen apps / auto-hide). Called once per timer tick.
+    /// Hide the indicator when the taskbar itself is hidden or when a
+    /// fullscreen app owns the taskbar's monitor (games, video players).
+    /// Called once per timer tick.
     fn sync_bar_visibility(&mut self) {
         if self.bar.is_null() {
             return;
         }
-        // Only hide the indicator when Explorer's taskbar window itself is
-        // hidden. Comparing taskbar/screen rectangles was fragile under DPI
-        // scaling and auto-hide and could hide the pill while Netr kept
-        // running with no way to bring it back.
-        let visible = unsafe {
+        // Hide when Explorer's taskbar window itself is hidden, or when a
+        // fullscreen app covers the taskbar's monitor. Borderless and
+        // fullscreen-optimised games are ordinary top-level windows that just
+        // cover the taskbar, so the topmost pill would otherwise float over
+        // the game. Comparing taskbar/screen rectangles instead was fragile
+        // under DPI scaling and auto-hide.
+        let exposed = unsafe {
             let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
-            taskbar.is_null() || IsWindowVisible(taskbar) != 0
+            (taskbar.is_null() || IsWindowVisible(taskbar) != 0) && !fullscreen_app_active(taskbar)
         };
-        if visible != self.bar_shown {
-            self.bar_shown = visible;
+        self.bar_allowed = exposed;
+        if exposed != self.bar_shown {
+            self.bar_shown = exposed;
             unsafe {
-                if visible {
+                if exposed {
                     ShowWindow(self.bar, SW_SHOWNOACTIVATE);
                 } else {
                     ShowWindow(self.bar, SW_HIDE);
                 }
             }
         }
-        if visible {
+        if exposed {
             ensure_above_taskbar(self.bar);
+        } else if !self.popup.is_null() && unsafe { IsWindowVisible(self.popup) } != 0 {
+            // The card is topmost too; never leave it over a fullscreen app.
+            unsafe { ShowWindow(self.popup, SW_HIDE) };
         }
     }
 
@@ -1616,6 +1628,10 @@ fn open_popup() {
         _ => return,
     };
     unsafe {
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        if fullscreen_app_active(taskbar) {
+            return;
+        }
         with_app(|app| app.render_popup());
         ShowWindow(popup, SW_SHOW);
         SetForegroundWindow(popup);
@@ -1849,6 +1865,68 @@ unsafe extern "system" fn zorder_changed(
     });
 }
 
+/// Is a fullscreen app (game, video player, ...) in the foreground on the
+/// same monitor as the taskbar?
+///
+/// Such apps are ordinary top-level windows that cover the monitor, so the
+/// taskbar's `IsWindowVisible` stays true while a `WS_EX_TOPMOST` Netr window
+/// would render on top of the game. Maximized windows are excluded (they
+/// overshoot the monitor bounds by their frame and are zoomed), as are the
+/// desktop, the shell and Netr's own windows.
+unsafe fn fullscreen_app_active(taskbar: HWND) -> bool {
+    let foreground = GetForegroundWindow();
+    if foreground.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 64];
+    let len = GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&class[..(len as usize).min(class.len())]);
+        if matches!(
+            name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NetrBarWindow"
+                | "NetrPopup"
+                | "NetrAppWindow"
+        ) {
+            return false;
+        }
+    }
+    // Only the monitor that hosts the taskbar (and the pill) matters. If
+    // Explorer's taskbar is gone, the pill falls back to the primary screen,
+    // so any fullscreen foreground app should hide it.
+    let taskbar_monitor = if taskbar.is_null() {
+        MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST)
+    } else {
+        let taskbar_monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+        if taskbar_monitor != MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) {
+            return false;
+        }
+        taskbar_monitor
+    };
+    if IsZoomed(foreground) != 0 {
+        return false;
+    }
+    let style = GetWindowLongW(foreground, GWL_STYLE) as u32;
+    if style & WS_CAPTION == WS_CAPTION {
+        return false;
+    }
+    let mut rect: RECT = std::mem::zeroed();
+    if GetWindowRect(foreground, &mut rect) == 0 {
+        return false;
+    }
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(taskbar_monitor, &mut info) == 0 {
+        return false;
+    }
+    let m = info.rcMonitor;
+    rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+}
+
 /// Put a Netr window back in front of Explorer when the taskbar has
 /// swallowed it.
 ///
@@ -1925,6 +2003,7 @@ fn environment_changed() {
             app.bar_width = 0;
         }
         app.bar_light = taskbar_is_light();
+        app.sync_bar_visibility();
         app.refresh_bar(true);
         !app.popup.is_null() && unsafe { IsWindowVisible(app.popup) } != 0
     })
@@ -2165,6 +2244,7 @@ fn synthetic_app(online: bool, render: Renderer) -> App {
         bar_key: (false, 0, 0, false, false, 0, false),
         bar_light: false,
         bar_shown: false,
+        bar_allowed: true,
         render,
         graph_rx: Vec::with_capacity(64),
         graph_tx: Vec::with_capacity(64),
@@ -2466,12 +2546,16 @@ pub fn run() {
             bar_key: (false, 0, 0, false, false, 0, false),
             bar_light: taskbar_is_light(),
             bar_shown: false,
+            bar_allowed: true,
             render,
             graph_rx: Vec::with_capacity(64),
             graph_tx: Vec::with_capacity(64),
         };
         app.sample();
         app.refresh_bar(true);
+        // Apply fullscreen/taskbar visibility before the message loop runs so
+        // a pill never appears over a fullscreen app that is already open.
+        app.sync_bar_visibility();
         (*APP.0.get()) = Some(app);
 
         // If autostart is on, always refresh the Run entry to point at this
