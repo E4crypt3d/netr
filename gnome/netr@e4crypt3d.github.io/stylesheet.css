@@ -35,6 +35,23 @@
     font-weight: bold;
 }
 
+/* Tiny version/update pill sharing the header row: smaller and shorter than
+ * the state badge, so the row and menu keep their existing height and width. */
+.netr-update-btn {
+    padding: 1px 5px;
+    border-radius: 999px;
+    background-color: transparent;
+}
+
+.netr-update-btn:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.netr-update-label {
+    font-size: 0.72em;
+    color: #9a9a9a;
+}
+
 .netr-badge {
     spacing: 6px;
     padding: 1px 8px;
@@ -134,8 +151,13 @@
 /* ---- light shell ---- */
 
 .netr-light .netr-caption,
-.netr-light .netr-iface-kind {
+.netr-light .netr-iface-kind,
+.netr-light .netr-update-label {
     color: #5a5a5a;
+}
+
+.netr-light .netr-update-btn:hover {
+    background-color: rgba(0, 0, 0, 0.06);
 }
 
 .netr-light .netr-badge {

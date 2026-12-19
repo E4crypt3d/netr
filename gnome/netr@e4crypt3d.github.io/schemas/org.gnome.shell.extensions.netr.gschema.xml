@@ -29,5 +29,10 @@
       <summary>Graph history length in seconds</summary>
       <description>How much traffic history the popup graph keeps.</description>
     </key>
+    <key name="last-update-check" type="x">
+      <default>0</default>
+      <summary>Last automatic update check</summary>
+      <description>Unix time of the last automatic GitHub release check, so it runs at most once a day.</description>
+    </key>
   </schema>
 </schemalist>

@@ -164,12 +164,21 @@ export class History {
     series() {
         const rx = new Array(this.count);
         const tx = new Array(this.count);
+        this.seriesInto(rx, tx);
+        return {rx, tx};
+    }
+
+    // Oldest -> newest into caller-owned arrays, so the per-frame draw path
+    // does not allocate a pair of arrays every repaint.
+    seriesInto(rx, tx) {
         const start = (this.head - this.count + this.capacity) % this.capacity;
         for (let i = 0; i < this.count; i++) {
             const idx = (start + i) % this.capacity;
             rx[i] = this.rx[idx];
             tx[i] = this.tx[idx];
         }
+        rx.length = this.count;
+        tx.length = this.count;
         return {rx, tx};
     }
 

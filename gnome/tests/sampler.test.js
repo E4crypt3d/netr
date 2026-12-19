@@ -79,6 +79,17 @@ check('history peak', h.peak() === 8, h.peak());
 h.clear();
 check('history clear', h.count === 0);
 
+// seriesInto reuses caller-owned buffers instead of allocating fresh arrays.
+const hb = new History(3);
+const rxA = [], txA = [];
+hb.push(1, 2); hb.push(3, 4);
+hb.seriesInto(rxA, txA);
+check('seriesInto values', rxA.length === 2 && rxA[1] === 3 && txA[1] === 4);
+hb.push(5, 6); hb.push(7, 8);
+hb.seriesInto(rxA, txA);
+check('seriesInto wraps into same arrays',
+    rxA.length === 3 && rxA[0] === 3 && rxA[2] === 7 && txA[0] === 4);
+
 // panel text and icon: offline is an explicit word, not a zero rate
 check('panel offline', panelText({online: false, rx: 500, tx: 500}) === 'Offline',
     panelText({online: false, rx: 500, tx: 500}));

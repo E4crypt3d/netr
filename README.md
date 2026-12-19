@@ -55,6 +55,7 @@ WebView, no shared GUI framework and no background service.
 | **No negative spikes** | Rates clamp at zero when an interface counter resets. |
 | **Native on every platform** | Win32 + GDI on Windows, AppKit via objc2 on macOS, GJS on GNOME. |
 | **Tiny and fast** | Each platform is a self-contained tree with no shared runtime. |
+| **Updates itself** | A tiny clickable version pill in the existing popup header row checks for updates daily in the background and installs them silently (see [Updates](#updates)). |
 
 ### Supported platforms
 
@@ -90,6 +91,11 @@ Requirements: GNOME Shell 45 to 50 with `gnome-extensions` and
 `glib-compile-schemas` (part of the `gnome-shell` and `glib2` packages on most
 distributions).
 
+Installed copies also update themselves: once a day the extension checks
+GitHub, downloads the newer release bundle and installs it with
+`gnome-extensions install --force`; the next login runs the new version.
+Click the tiny version pill in the popup header row to check immediately.
+
 ### Windows 10/11
 
 1. Open the [latest release](https://github.com/E4crypt3d/netr/releases/latest).
@@ -109,6 +115,12 @@ console window. Left-click the indicator for the popup, which has a
 To keep a launcher on the taskbar, right-click `netr-windows-x86_64.exe` and
 choose **Pin to taskbar** — starting Netr from that pin while it is already
 running opens the popup instead of starting a second copy.
+
+The native app checks GitHub once a day and updates itself silently through a
+hidden PowerShell helper that waits for the old process to exit, replaces the
+exe (or installs to `%LOCALAPPDATA%\Netr\Netr.exe` when the original folder is
+not writable) and relaunches. Click the tiny version pill in the popup header
+row to check immediately.
 
 > **SmartScreen warning?** The binary is unsigned, so Windows may show a
 > warning. Choose **More info**, then **Run anyway**.
@@ -136,6 +148,12 @@ three switches as the GNOME extension.
 xattr -d com.apple.quarantine netr-macos-universal
 ```
 
+The app checks GitHub once a day and updates itself: it downloads and
+validates the universal binary first, then a detached helper atomically replaces
+it in place (falling back to `~/Applications` when the current location is not
+writable), clears quarantine and relaunches. Click the tiny version pill in the
+popup header row to check immediately.
+
 ### Direct download table
 
 All artifacts are attached to every release:
@@ -150,6 +168,25 @@ All artifacts are attached to every release:
 | `netr-macos-arm64` | macOS | Apple Silicon only |
 | `netr-macos-x86_64` | macOS | Intel only |
 | `netr-macos.zip` | macOS | All three macOS binaries in one archive |
+
+## Updates
+
+All builds check the GitHub release API once a day and update themselves with
+no user action required. Builds older than 0.4.0 do not have the updater yet,
+so each user updates to 0.4.0 once by hand (or installs it fresh); every later
+release arrives automatically. The check is rate-limited by a stored timestamp
+(GSettings for GNOME, `HKCU\Software\Netr\LastUpdateCheck` for Windows,
+`NSUserDefaults` for macOS), runs in the background, and treats errors, offline
+runs, malformed JSON, invalid tags, bad or oversized downloads and clock skew
+as retry-after-a-day failures rather than breaking the network monitor.
+
+The tiny version/update pill lives in an existing popup header row so the
+menu/card keeps its original width and height. Clicking it performs an immediate
+check. GNOME downloads and installs the extension bundle with
+`gnome-extensions install --force`; Windows downloads and validates the
+architecture-matched PE executable over WinHTTP and swaps it with the hidden
+helper; macOS downloads and validates the universal Mach-O binary with `curl`
+and swaps it atomically with the detached helper.
 
 ## Using Netr
 
@@ -172,6 +209,10 @@ All artifacts are attached to every release:
 - **macOS:** click the menu bar item to toggle the popover, right-click for
   **Start at Login** / **Quit Netr**.
 - **GNOME:** click the top bar indicator to open the popup.
+- Every popup shows a tiny version pill in the existing header row (so the
+  layout does not grow). Click it to check for updates immediately; it shows
+  `Checking…`, `Up to date`, `Check failed`, or the version being installed.
+  Background checks run silently once a day.
 
 ## GNOME extension settings
 
@@ -242,21 +283,25 @@ run on any OS.
 windows/          Rust crate for the Windows taskbar app
   src/core.rs     sampling math (rates, state, formatting, history)
   src/net.rs      IP Helper API (GetIfTable2)
-  src/settings.rs HKCU settings for the popup switches
+  src/settings.rs HKCU settings and update timestamp
   src/startup.rs  HKCU Run key
-  src/ui.rs       taskbar indicator, popup window, GDI painting
+  src/update.rs   version comparison, release-tag parsing and update scheduling
+  src/ui.rs       taskbar indicator, popup window, GDI painting, self-update
 macos/            Rust crate for the macOS menu bar app
   src/core.rs     sampling math
   src/net.rs      getifaddrs + NET_RT_IFLIST2 counters
   src/startup.rs  LaunchAgent plist
-  src/ui.rs       NSStatusItem, NSPopover, NSBezierPath card
+  src/update.rs   version comparison, release-tag parsing and update scheduling
+  src/ui.rs       NSStatusItem, NSPopover, NSBezierPath card, self-update
 gnome/            GNOME Shell extension (GJS)
   netr@e4crypt3d.github.io/
-    extension.js  panel indicator and popup
+    extension.js  panel indicator, popup and update check
+    update.js     release-tag parsing and version comparison
     lib/sampler.js  sampling math
     lib/sysfs.js    sysfs + NetworkManager connectivity
   tests/          sampler tests
   install.sh      local install helper
+tests/            JS update, version consistency and changelog tests (`npm test`)
 packaging/        Homebrew cask and winget manifest helpers
 docs/screenshots/ Platform screenshots used in this README
 .github/workflows Unified release workflow and macOS PR check

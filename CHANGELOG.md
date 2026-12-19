@@ -2,6 +2,55 @@
 
 Everything that changed in Netr, newest first.
 
+## 0.4.0 - 19 December 2026
+
+### New
+
+- **Automatic updates, with a tiny manual check and the version in view.**
+  All three apps check GitHub for a newer release once a day in the
+  background and install it without the user needing to do anything:
+  - **GNOME:** checks the latest release, downloads the extension bundle and
+    installs it with `gnome-extensions install --force`; the new version loads
+    at the next login. A tiny version pill shares the existing header row with
+    the title and state badge, so it adds no width or height. Clicking it
+    checks immediately and shows `Checking…`, `Up to date`, `Check failed`, or
+    the version installed ready for the next login.
+  - **Windows:** checks the GitHub release API and downloads the matching
+    architecture's `netr-windows-x86_64.exe` or `netr-windows-aarch64.exe` over
+    WinHTTP (no new dependencies). A hidden PowerShell helper waits for the old
+    process to exit, swaps the exe in place (falling back to
+    `%LOCALAPPDATA%\Netr\Netr.exe` when the original folder is not writable)
+    and restarts it. The version pill shares the existing popup header row
+    between the title and the Online/Offline badge, so the card size does not
+    change.
+  - **macOS:** checks the release API with the system `curl`, downloads and
+    validates the universal `netr-macos-universal` binary (Mach-O magic and
+    size), then a detached helper atomically replaces the binary in place (or
+    falls back to `~/Applications`), clears quarantine and relaunches. Its
+    version pill shares the existing popup header row, so the card size does
+    not change.
+  - Update checks are rate-limited to once a day, tolerate malformed JSON,
+    bad versions, HTTP errors, timeouts, oversized or truncated downloads,
+    clock skew, offline runs and unwritable install folders, clean up temp
+    files, and show a failed check only when requested manually.
+- **Version checking is tested.** `tests/update.test.mjs`, the Rust update
+  modules' unit tests on Windows and macOS, and
+  `tests/version.test.mjs`/`tests/changelog.test.mjs` cover version comparison,
+  release-tag parsing, update scheduling, download URLs, PE/Mach-O validation
+  and the version copies across the manifests, metadata, resource file,
+  lockfiles and packaging.
+
+### Performance
+
+- The GNOME graph reuses its sample buffers across repaints instead of
+  allocating fresh arrays every second, and the Windows popup/taskbar text
+  paths reuse a UTF-16 scratch buffer instead of allocating per label. The
+  macOS menu bar skips reformatting its panel label when the rate and settings
+  have not changed. All rendering, sampling and UI behavior are unchanged.
+
+Builds older than 0.4.0 have no updater yet, so update to 0.4.0 once manually;
+every later release arrives automatically.
+
 ## 0.3.2 - 15 December 2026
 
 ### Changed

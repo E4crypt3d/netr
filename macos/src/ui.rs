@@ -8,6 +8,11 @@
 #![cfg(target_os = "macos")]
 
 use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
@@ -28,6 +33,9 @@ use netr_macos::core::{
     format_rate, panel_text_with, primary_interface, rates_between_into, resolve_state,
     session_label, totals, Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
 };
+use netr_macos::update;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Popup layout shared with the Windows port and matched to the GNOME popup.
 const POPUP_W: f64 = 360.0;
@@ -47,6 +55,35 @@ const TOGGLE_LABELS: [&str; 3] = [
     "Show rates in the panel",
     "List down interfaces",
 ];
+const UPDATE_PILL_H: f64 = 20.0;
+const UPDATE_PILL_Y: f64 = 15.0;
+
+enum UpdateResult {
+    UpToDate,
+    Updated { version: String, staged: PathBuf },
+    Failed,
+}
+
+static UPDATE_RESULT: Mutex<Option<UpdateResult>> = Mutex::new(None);
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn idle_update_line() -> String {
+    format!("v{VERSION} ↻")
+}
+
+fn status_update_line(status: &str) -> String {
+    format!("v{VERSION} · {status}")
+}
+
+fn progress_update_line(next: &str) -> String {
+    format!("v{VERSION} → v{next}…")
+}
 
 fn load_settings() -> Settings {
     let defaults = NSUserDefaults::standardUserDefaults();
@@ -78,6 +115,16 @@ struct AppState {
     history: History,
     autostart: bool,
     settings: Settings,
+    /// Tiny header line showing the version and update status.
+    update_line: String,
+    update_busy: bool,
+    /// True when the user asked for this check (or clicked while the
+    /// background check was already running), so the result is shown.
+    update_manual: bool,
+    last_update_check: i64,
+    update_poll_timer: Option<Retained<NSTimer>>,
+    exe: String,
+    last_panel_key: Option<(bool, u64, u64, bool, bool)>,
     status_item: Option<Retained<NSStatusItem>>,
     popover: Option<Retained<NSPopover>>,
     card: Option<Retained<CardView>>,
@@ -100,6 +147,7 @@ struct AppState {
     col_knob: Retained<NSColor>,
     col_green: Retained<NSColor>,
     col_red: Retained<NSColor>,
+    col_pill: Retained<NSColor>,
     // Scratch buffers for the graph, reused across draws.
     graph_rx: Vec<f64>,
     graph_tx: Vec<f64>,
@@ -109,6 +157,8 @@ struct AppState {
 
 impl AppState {
     fn new() -> Self {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let last_update_check = defaults.integerForKey(&NSString::from_str("LastUpdateCheck")) as i64;
         Self {
             samples: Vec::new(),
             prev: Vec::new(),
@@ -119,6 +169,15 @@ impl AppState {
             history: History::new(60),
             autostart: crate::startup::is_enabled(),
             settings: load_settings(),
+            update_line: idle_update_line(),
+            update_busy: false,
+            update_manual: false,
+            last_update_check,
+            update_poll_timer: None,
+            exe: std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            last_panel_key: None,
             status_item: None,
             popover: None,
             card: None,
@@ -139,6 +198,7 @@ impl AppState {
             col_knob: rgb(1.0, 1.0, 1.0, 1.0),
             col_green: NSColor::systemGreenColor(),
             col_red: NSColor::systemRedColor(),
+            col_pill: NSColor::quaternaryLabelColor(),
             graph_rx: Vec::with_capacity(64),
             graph_tx: Vec::with_capacity(64),
             last_title: String::new(),
@@ -194,14 +254,26 @@ impl AppState {
     }
 
     fn refresh(&mut self) {
+        let panel_key = (
+            self.state == Connectivity::Online,
+            self.total.rx.to_bits(),
+            self.total.tx.to_bits(),
+            self.settings.use_bits,
+            self.settings.show_panel_rates,
+        );
         if let Some(item) = &self.status_item {
             if let Some(button) = item.button(unsafe { MainThreadMarker::new_unchecked() }) {
-                let title = self.panel_text();
-                // Only set the title when it changed: assigning the same
-                // string still relayouts the status item.
-                if self.last_title != title {
-                    button.setTitle(&NSString::from_str(&title));
-                    self.last_title = title;
+                // Skip formatting the panel text when none of its inputs moved:
+                // a quiet link would otherwise allocate a string every second.
+                if self.last_panel_key != Some(panel_key) {
+                    self.last_panel_key = Some(panel_key);
+                    let title = self.panel_text();
+                    // Only set the title when it changed: assigning the same
+                    // string still relayouts the status item.
+                    if self.last_title != title {
+                        button.setTitle(&NSString::from_str(&title));
+                        self.last_title = title;
+                    }
                 }
                 let symbol = self.icon_symbol();
                 if self.last_icon != symbol {
@@ -238,6 +310,114 @@ impl AppState {
             _ => return,
         }
         save_settings(&self.settings);
+        self.refresh();
+    }
+
+    fn maybe_start_update_check(&mut self) {
+        let now = now_secs();
+        if !self.update_busy
+            && update::check_due(now, self.last_update_check, update::CHECK_INTERVAL_SECS)
+        {
+            self.start_update_check(false);
+        }
+    }
+
+    fn handle_update_click(&mut self) {
+        if self.update_busy {
+            self.update_manual = true;
+            if self.update_line == idle_update_line() {
+                self.update_line = status_update_line("Checking…");
+            }
+        } else {
+            self.start_update_check(true);
+        }
+        self.refresh();
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_busy {
+            if manual {
+                self.update_manual = true;
+            }
+            return;
+        }
+        self.update_busy = true;
+        self.update_manual = manual;
+        if manual {
+            self.update_line = status_update_line("Checking…");
+        }
+        std::thread::spawn(|| {
+            let result = perform_update_check();
+            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                *slot = Some(result);
+            }
+        });
+        if let Some(timer) = self.update_poll_timer.take() {
+            timer.invalidate();
+        }
+        if let Some(target) = self.target.clone() {
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.25,
+                    &target,
+                    sel!(updatePoll:),
+                    None,
+                    true,
+                )
+            };
+            self.update_poll_timer = Some(timer);
+        }
+    }
+
+    fn poll_update(&mut self) {
+        let Some(result) = UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        if let Some(timer) = self.update_poll_timer.take() {
+            timer.invalidate();
+        }
+        self.update_busy = false;
+        let manual = self.update_manual;
+        self.update_manual = false;
+        let now = now_secs();
+        self.last_update_check = now;
+        let defaults = NSUserDefaults::standardUserDefaults();
+        defaults.setInteger_forKey(now as isize, &NSString::from_str("LastUpdateCheck"));
+        match result {
+            UpdateResult::UpToDate => {
+                self.update_line = if manual {
+                    status_update_line("Up to date")
+                } else {
+                    idle_update_line()
+                };
+            }
+            UpdateResult::Failed => {
+                self.update_line = if manual {
+                    status_update_line("Check failed")
+                } else {
+                    idle_update_line()
+                };
+            }
+            UpdateResult::Updated { version, staged } => {
+                self.update_line = progress_update_line(&version);
+                self.refresh();
+                if apply_update(&staged, &self.exe) {
+                    if let Some(timer) = self.update_poll_timer.take() {
+                        timer.invalidate();
+                    }
+                    if let Some(timer) = self.timer.take() {
+                        timer.invalidate();
+                    }
+                    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+                    NSApplication::sharedApplication(mtm).terminate(None);
+                    return;
+                }
+                if let Some(work) = staged.parent() {
+                    let _ = fs::remove_dir_all(work);
+                }
+                self.update_line = status_update_line("Check failed");
+            }
+        }
         self.refresh();
     }
 }
@@ -282,7 +462,20 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let p = self.convertPoint_fromView(event.locationInWindow(), None);
-            if p.x >= PAD && p.x <= POPUP_W - PAD {
+            let hit_update = with_app(|app| {
+                let state_text = if app.state == Connectivity::Online { "Online" } else { "Offline" };
+                let state_w = text_width(state_text, &app.font_body);
+                let (ux, uy, uw, uh) =
+                    update_pill_rect(&app.update_line, &app.font_small, state_w);
+                if p.x >= ux && p.x <= ux + uw && p.y >= uy && p.y <= uy + uh {
+                    app.handle_update_click();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if !hit_update && p.x >= PAD && p.x <= POPUP_W - PAD {
                 for i in 0..TOGGLE_LABELS.len() {
                     let top = TOGGLE_TOP + i as f64 * TOGGLE_H;
                     if p.y >= top && p.y < top + TOGGLE_H {
@@ -330,6 +523,13 @@ fn text_width(text: &str, font: &NSFont) -> f64 {
     let dict = attrs(font, &NSColor::labelColor());
     let s = NSString::from_str(text);
     unsafe { s.sizeWithAttributes(Some(&dict)).width }
+}
+
+fn update_pill_rect(text: &str, font: &NSFont, state_w: f64) -> (f64, f64, f64, f64) {
+    let w = text_width(text, font) + 12.0;
+    let state_left = POPUP_W - PAD - state_w - 14.0;
+    let x = (state_left - 10.0 - w).max(PAD + 48.0);
+    (x, UPDATE_PILL_Y, w, UPDATE_PILL_H)
 }
 
 fn draw_dot(x: f64, y: f64, color: &NSColor) {
@@ -382,6 +582,19 @@ fn draw_card(app: &mut AppState) {
         NSColor::systemRedColor()
     };
     let state_w = text_width(state_text, &font_body);
+    let (pill_x, pill_y, pill_w, pill_h) =
+        update_pill_rect(&app.update_line, &font_small, state_w);
+    app.col_pill.setFill();
+    let pill = NSRect::new(NSPoint::new(pill_x, pill_y), NSSize::new(pill_w, pill_h));
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(pill, pill_h / 2.0, pill_h / 2.0)
+        .fill();
+    draw_string(
+        &app.update_line,
+        pill_x + 6.0,
+        pill_y + 3.0,
+        &font_small,
+        &NSColor::secondaryLabelColor(),
+    );
     draw_string(
         state_text,
         POPUP_W - PAD - state_w,
@@ -574,9 +787,15 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: Option<&AnyObject>) {
             with_app(|app| {
+                app.maybe_start_update_check();
                 app.sample();
                 app.refresh();
             });
+        }
+
+        #[unsafe(method(updatePoll:))]
+        fn update_poll(&self, _timer: Option<&AnyObject>) {
+            with_app(|app| app.poll_update());
         }
 
         #[unsafe(method(togglePopover:))]
@@ -646,6 +865,177 @@ impl Target {
         let this = Self::alloc(mtm).set_ivars(TargetIvars);
         unsafe { msg_send![super(this), init] }
     }
+}
+
+// ---- self-update ---------------------------------------------------------
+
+fn perform_update_check() -> UpdateResult {
+    let Some(json) = curl_get(update::RELEASE_API_URL, 1_000_000, "20") else {
+        return UpdateResult::Failed;
+    };
+    let json = String::from_utf8_lossy(&json);
+    let Some(tag) = update::release_tag(&json) else {
+        return UpdateResult::Failed;
+    };
+    if !update::is_newer(&tag, VERSION) {
+        return UpdateResult::UpToDate;
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let work = std::env::temp_dir().join(format!(
+        "netr-update-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&work);
+    if fs::create_dir_all(&work).is_err() {
+        return UpdateResult::Failed;
+    }
+    let binary = work.join("netr-macos-universal");
+    let url = update::asset_url(&tag, update::MACOS_ASSET);
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        "52428800",
+        "-H",
+    ])
+    .arg(format!("User-Agent: Netr/{VERSION}"))
+    .arg("-o")
+    .arg(&binary)
+    .arg(&url);
+    let ok = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let size = fs::metadata(&binary).map(|m| m.len()).unwrap_or(0);
+    let magic_ok = fs::read(&binary)
+        .map(|bytes| bytes.len() >= 4096 && update::looks_like_macho(&bytes))
+        .unwrap_or(false);
+    if !ok || size < 4096 || !magic_ok {
+        let _ = fs::remove_dir_all(&work);
+        return UpdateResult::Failed;
+    }
+    UpdateResult::Updated {
+        version,
+        staged: binary,
+    }
+}
+
+fn curl_get(url: &str, max_bytes: usize, timeout_secs: &str) -> Option<Vec<u8>> {
+    let out = Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            timeout_secs,
+            "--max-filesize",
+        ])
+        .arg(max_bytes.to_string())
+        .arg("-H")
+        .arg(format!("User-Agent: Netr/{VERSION}"))
+        .arg(url)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() > max_bytes {
+        return None;
+    }
+    Some(out.stdout)
+}
+
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Wait for this process to exit, atomically replace the universal binary in
+/// place (falling back to `~/Applications` when the current location is not
+/// writable), clear quarantine and relaunch the new build.
+fn apply_update(staged: &Path, exe: &str) -> bool {
+    let pid = std::process::id();
+    let work = staged
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| staged.to_path_buf());
+    let new = sh_quote(&staged.to_string_lossy());
+    let work = sh_quote(&work.to_string_lossy());
+    let target = if exe.is_empty() {
+        "''".to_string()
+    } else {
+        sh_quote(exe)
+    };
+    let script = format!(
+        r#"(
+i=0
+while kill -0 {pid} 2>/dev/null; do
+  sleep 0.2
+  i=$((i + 1))
+  if [ "$i" -ge 150 ]; then exit 1; fi
+done
+NEW={new}
+WORK={work}
+TARGET={target}
+BASE=${{TARGET##*/}}
+if [ -f "$NEW" ] && [ -n "$TARGET" ] && [ -w "$(dirname "$TARGET")" ]; then
+  rm -f "$TARGET.new"
+  if cp "$NEW" "$TARGET.new" 2>/dev/null && chmod +x "$TARGET.new" 2>/dev/null; then
+    if mv -f "$TARGET.new" "$TARGET" 2>/dev/null; then
+      chmod +x "$TARGET" 2>/dev/null
+      xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+      rm -rf "$WORK"
+      /usr/bin/nohup "$TARGET" >/dev/null 2>&1 &
+      exit 0
+    fi
+  fi
+  rm -f "$TARGET.new"
+fi
+if [ -f "$NEW" ]; then
+  DEST="$HOME/Applications/${{BASE:-netr}}"
+  mkdir -p "$HOME/Applications"
+  rm -f "$DEST.new"
+  if cp "$NEW" "$DEST.new" 2>/dev/null && chmod +x "$DEST.new" 2>/dev/null && \
+     mv -f "$DEST.new" "$DEST" 2>/dev/null; then
+    chmod +x "$DEST" 2>/dev/null
+    xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
+    rm -rf "$WORK"
+    /usr/bin/nohup "$DEST" >/dev/null 2>&1 &
+    exit 0
+  fi
+  rm -f "$DEST.new"
+fi
+if [ -n "$TARGET" ] && [ -x "$TARGET" ]; then
+  /usr/bin/nohup "$TARGET" >/dev/null 2>&1 &
+fi
+rm -rf "$WORK"
+)"#,
+        pid = pid,
+        new = new,
+        work = work,
+        target = target,
+    );
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 // ---- run -----------------------------------------------------------------

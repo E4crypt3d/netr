@@ -1,0 +1,10 @@
+{
+  "name": "netr",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Update, version and changelog tests for Netr",
+  "scripts": {
+    "test": "node --test tests/update.test.mjs tests/version.test.mjs tests/changelog.test.mjs"
+  }
+}

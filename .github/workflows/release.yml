@@ -46,6 +46,9 @@ jobs:
       - name: Install GJS
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gjs libglib2.0-bin
 
+      - name: Update, version and changelog tests
+        run: npm test
+
       - name: GNOME extension tests
         run: gjs -m gnome/tests/sampler.test.js
 
@@ -212,7 +215,7 @@ jobs:
           # the bundle, having just rebuilt it from the XML.
           glib-compile-schemas "$ext/schemas"
           rm -rf "$ext/build" && mkdir -p "$ext/build/schemas" "$ext/build/lib"
-          cp "$ext/metadata.json" "$ext/extension.js" "$ext/stylesheet.css" "$ext/icon.png" LICENSE "$ext/build/"
+          cp "$ext/metadata.json" "$ext/extension.js" "$ext/update.js" "$ext/stylesheet.css" "$ext/icon.png" LICENSE "$ext/build/"
           cp "$ext/lib/"*.js "$ext/build/lib/"
           cp "$ext/schemas/"*.gschema.xml "$ext/schemas/gschemas.compiled" "$ext/build/schemas/"
 
@@ -228,7 +231,7 @@ jobs:
           echo "Bundle: $bundle"
           unzip -l "$bundle"
 
-          for required in metadata.json extension.js stylesheet.css icon.png LICENSE \
+          for required in metadata.json extension.js update.js stylesheet.css icon.png LICENSE \
                           lib/sampler.js lib/sysfs.js schemas/gschemas.compiled; do
             unzip -Z1 "$bundle" | grep -qx "$required" || { echo "::error::$required missing from bundle"; exit 1; }
           done

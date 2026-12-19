@@ -15,17 +15,22 @@
 
 #![cfg(windows)]
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use netr::canvas::{ink, rounded_coverage, seal, Canvas, Ink, RectF};
 use netr::core::{
     format_rate, primary_interface, rates_between_into, resolve_state, session_label, totals,
     Connectivity, History, InterfaceSample, LinkKind, Rate, Settings,
 };
+use netr::update;
 
 use crate::{identity, net, settings, startup};
 
@@ -37,11 +42,20 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
     GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP,
+    HDC, HFONT,
     HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
@@ -133,6 +147,8 @@ const TOGGLE_LABELS: [&str; 4] = [
     "Start with Windows",
 ];
 const WM_APP_HIDE: u32 = WM_APP + 1;
+const WM_APP_UPDATE: u32 = WM_APP + 2;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const ID_AUTOSTART: usize = 1001;
 const ID_EXIT: usize = 1002;
@@ -177,11 +193,54 @@ impl LinkIcon {
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static SHOW_POPUP_MSG: AtomicU32 = AtomicU32::new(0);
 
+enum UpdateResult {
+    UpToDate,
+    Updated { version: String, staged: PathBuf },
+    Failed,
+}
+
+static UPDATE_RESULT: Mutex<Option<UpdateResult>> = Mutex::new(None);
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn idle_update_line() -> String {
+    format!("v{VERSION} ↻")
+}
+
+fn status_update_line(status: &str) -> String {
+    format!("v{VERSION} · {status}")
+}
+
+fn progress_update_line(next: &str) -> String {
+    format!("v{VERSION} → v{next}…")
+}
+
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+thread_local! {
+    /// Reused UTF-16 scratch buffer for text drawn/measured every frame, so
+    /// the popup and taskbar paint paths do not allocate per label.
+    static WIDE_SCRATCH: RefCell<Vec<u16>> = RefCell::new(Vec::new());
+}
+
+fn with_wide<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    WIDE_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.extend(text.encode_utf16());
+        buf.push(0);
+        f(&buf)
+    })
 }
 
 /// Does the taskbar use the light theme? The taskbar indicator picks the
@@ -428,9 +487,10 @@ fn colorref(color: Ink) -> COLORREF {
 
 unsafe fn measure_text(dc: HDC, font: HFONT, text: &str) -> i32 {
     let old = SelectObject(dc, font as HGDIOBJ);
-    let w = wide(text);
     let mut size = SIZE { cx: 0, cy: 0 };
-    GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut size);
+    with_wide(text, |w| {
+        GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32 - 1, &mut size);
+    });
     SelectObject(dc, old);
     size.cx
 }
@@ -438,14 +498,15 @@ unsafe fn measure_text(dc: HDC, font: HFONT, text: &str) -> i32 {
 unsafe fn draw_text(dc: HDC, font: HFONT, color: Ink, text: &str, mut rect: RECT, align: u32) {
     let old = SelectObject(dc, font as HGDIOBJ);
     SetTextColor(dc, colorref(color));
-    let w = wide(text);
-    DrawTextW(
-        dc,
-        w.as_ptr(),
-        -1,
-        &mut rect,
-        align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
+    with_wide(text, |w| {
+        DrawTextW(
+            dc,
+            w.as_ptr(),
+            -1,
+            &mut rect,
+            align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    });
     SelectObject(dc, old);
 }
 
@@ -525,6 +586,7 @@ struct PopupView<'a> {
     history: &'a History,
     settings: Settings,
     autostart: bool,
+    update_line: &'a str,
     graph_rx: &'a mut Vec<f64>,
     graph_tx: &'a mut Vec<f64>,
 }
@@ -549,6 +611,8 @@ struct Renderer {
     bar_slot: i32,
     /// Clickable switch rows in popup client coordinates.
     hits: Vec<(usize, RECT)>,
+    /// Clickable tiny version/update pill in popup client coordinates.
+    update_hit: Option<RECT>,
 }
 
 impl Renderer {
@@ -585,6 +649,7 @@ impl Renderer {
             base: Vec::new(),
             bar_slot: 0,
             hits: Vec::new(),
+            update_hit: None,
         };
         renderer.build_popup_base();
         Some(renderer)
@@ -690,6 +755,7 @@ impl Renderer {
             self.margin_bottom = margin_bottom;
             self.bar_slot = 0;
             self.hits.clear();
+            self.update_hit = None;
             self.build_popup_base();
             true
         }
@@ -918,6 +984,20 @@ impl Renderer {
         let badge_y = sf(25.0) - badge_h / 2.0;
         let badge = RectF::new(badge_x, badge_y, badge_w, badge_h);
 
+        // Tiny version/update pill shares the existing header row between the
+        // title and the state badge, so the card size does not change.
+        let update_tw = measure_text(hdc, self.fonts.small, view.update_line) as f32 / scale;
+        let update_w = update_tw + 12.0;
+        let update_h = 20.0;
+        let update_x = ((badge_x / scale - 8.0 - update_w).max(PAD as f32 + 48.0)).max(0.0);
+        let update_y = 25.0 - update_h / 2.0;
+        let update_rect = RectF::new(
+            sf(update_x),
+            sf(update_y),
+            sf(update_w),
+            sf(update_h),
+        );
+
         let flags = [
             settings.use_bits,
             settings.show_panel_rates,
@@ -925,6 +1005,15 @@ impl Renderer {
             autostart,
         ];
         self.hits.clear();
+        self.update_hit = Some(lrect(
+            ox,
+            oy,
+            scale,
+            update_x,
+            update_y,
+            update_w,
+            update_h,
+        ));
         for (i, _) in TOGGLE_LABELS.iter().enumerate() {
             let top = s(TOGGLE_TOP + i as i32 * TOGGLE_H);
             let bottom = s(TOGGLE_TOP + (i as i32 + 1) * TOGGLE_H);
@@ -955,8 +1044,9 @@ impl Renderer {
             bits.copy_from_slice(&self.base);
             let mut canvas = Canvas::wrap(bits, surf_w, surf_h, ox, oy);
 
-            // Header badge background and state dot.
+            // Header badge background, tiny version pill and state dot.
             canvas.fill_round_rect(badge, badge_h / 2.0, C_BADGE);
+            canvas.fill_round_rect(update_rect, update_rect.h / 2.0, C_BADGE);
             canvas.fill_circle(
                 badge_x + badge_pad_x + dot_r,
                 sf(25.0),
@@ -1077,6 +1167,23 @@ impl Renderer {
                 22.0,
             ),
             DT_LEFT,
+        );
+
+        draw_text(
+            hdc,
+            self.fonts.small,
+            C_MUTED,
+            view.update_line,
+            lrect(
+                ox,
+                oy,
+                scale,
+                update_x,
+                update_y,
+                update_w,
+                update_h,
+            ),
+            DT_CENTER,
         );
 
         draw_text(
@@ -1340,6 +1447,13 @@ struct App {
     history: History,
     autostart: bool,
     settings: Settings,
+    /// Tiny header line showing the version and update status.
+    update_line: String,
+    update_busy: bool,
+    /// True when the user asked for this check (or clicked while the
+    /// background check was already running), so the result is shown.
+    update_manual: bool,
+    last_update_check: i64,
     // Taskbar indicator cache: repaint only when the visible state changes.
     bar_text: String,
     bar_width: i32,
@@ -1512,6 +1626,7 @@ impl App {
             samples,
             rates,
             history,
+            update_line,
             graph_rx,
             graph_tx,
             ..
@@ -1524,6 +1639,7 @@ impl App {
             history: &*history,
             settings,
             autostart,
+            update_line: &*update_line,
             graph_rx: &mut *graph_rx,
             graph_tx: &mut *graph_tx,
         };
@@ -1539,6 +1655,92 @@ impl App {
             unsafe {
                 present_layered(popup, &render.popup_surface, cx - ox, cy - oy, w, h);
             }
+        }
+    }
+
+    fn maybe_start_update_check(&mut self) {
+        let now = now_secs();
+        if !self.update_busy
+            && update::check_due(now, self.last_update_check, update::CHECK_INTERVAL_SECS)
+        {
+            self.start_update_check(false);
+        }
+    }
+
+    fn handle_update_click(&mut self) {
+        if self.update_busy {
+            self.update_manual = true;
+            if self.update_line == idle_update_line() {
+                self.update_line = status_update_line("Checking…");
+            }
+        } else {
+            self.start_update_check(true);
+        }
+        if !self.popup.is_null() && unsafe { IsWindowVisible(self.popup) } != 0 {
+            self.render_popup();
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_busy {
+            if manual {
+                self.update_manual = true;
+            }
+            return;
+        }
+        self.update_busy = true;
+        self.update_manual = manual;
+        if manual {
+            self.update_line = status_update_line("Checking…");
+        }
+        spawn_update_check(self.hwnd as usize);
+    }
+
+    fn handle_update_result(&mut self) {
+        let Some(result) = UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        self.update_busy = false;
+        let manual = self.update_manual;
+        self.update_manual = false;
+        let now = now_secs();
+        self.last_update_check = now;
+        settings::set_last_update_check(now);
+        match result {
+            UpdateResult::UpToDate => {
+                self.update_line = if manual {
+                    status_update_line("Up to date")
+                } else {
+                    idle_update_line()
+                };
+            }
+            UpdateResult::Failed => {
+                self.update_line = if manual {
+                    status_update_line("Check failed")
+                } else {
+                    idle_update_line()
+                };
+            }
+            UpdateResult::Updated { version, staged } => {
+                self.update_line = progress_update_line(&version);
+                if !self.popup.is_null() && unsafe { IsWindowVisible(self.popup) } != 0 {
+                    self.render_popup();
+                }
+                let exe = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if apply_update(&staged, &exe) {
+                    unsafe {
+                        DestroyWindow(self.hwnd);
+                    }
+                    return;
+                }
+                let _ = std::fs::remove_file(&staged);
+                self.update_line = status_update_line("Check failed");
+            }
+        }
+        if !self.popup.is_null() && unsafe { IsWindowVisible(self.popup) } != 0 {
+            self.render_popup();
         }
     }
 
@@ -1979,6 +2181,7 @@ fn ensure_above_taskbar(window: HWND) {
 /// open. The z-order check rides on this tick instead of a second timer.
 fn tick() {
     with_app(|app| {
+        app.maybe_start_update_check();
         app.sample();
         app.refresh_bar(false);
         app.sync_bar_visibility();
@@ -2042,6 +2245,10 @@ unsafe extern "system" fn app_wndproc(
             handle_command(hwnd, wparam & 0xFFFF);
             0
         }
+        WM_APP_UPDATE => {
+            with_app(|app| app.handle_update_result());
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -2097,6 +2304,13 @@ unsafe extern "system" fn popup_wndproc(
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             with_app(|app| {
+                let update_hit = app.render.update_hit.is_some_and(|r| {
+                    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+                });
+                if update_hit {
+                    app.handle_update_click();
+                    return;
+                }
                 let hit = app
                     .render
                     .hits
@@ -2131,6 +2345,307 @@ unsafe extern "system" fn popup_wndproc(
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
+}
+
+// ---- self-update ---------------------------------------------------------
+
+fn spawn_update_check(hwnd: usize) {
+    std::thread::spawn(move || {
+        let result = perform_update_check();
+        if let Ok(mut slot) = UPDATE_RESULT.lock() {
+            *slot = Some(result);
+        }
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_APP_UPDATE, 0, 0);
+        }
+    });
+}
+
+fn perform_update_check() -> UpdateResult {
+    let Some(json) = http_get(update::RELEASE_API_URL, 1_000_000) else {
+        return UpdateResult::Failed;
+    };
+    let json = String::from_utf8_lossy(&json);
+    let Some(tag) = update::release_tag(&json) else {
+        return UpdateResult::Failed;
+    };
+    if !update::is_newer(&tag, VERSION) {
+        return UpdateResult::UpToDate;
+    }
+    let Some(asset) = update::windows_asset() else {
+        return UpdateResult::Failed;
+    };
+    let url = update::asset_url(&tag, asset);
+    let Some(bytes) = http_get(&url, 32 * 1024 * 1024) else {
+        return UpdateResult::Failed;
+    };
+    if bytes.len() < 1024 || !update::looks_like_pe(&bytes) {
+        return UpdateResult::Failed;
+    }
+    let Some(dir) = local_appdata_dir().map(|p| p.join("Netr").join("updates")) else {
+        return UpdateResult::Failed;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return UpdateResult::Failed;
+    }
+    // Best-effort cleanup of older staged installers.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("exe") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let version = tag
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let staged = dir.join(format!("Netr-{version}.exe"));
+    if std::fs::write(&staged, &bytes).is_err() {
+        return UpdateResult::Failed;
+    }
+    UpdateResult::Updated { version, staged }
+}
+
+struct WinHttpHandle(*mut core::ffi::c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Minimal HTTPS GET via WinHTTP (no extra crate): returns the body when
+/// the final response after redirects is HTTP 200.
+fn http_get(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let ua = format!("Netr/{VERSION}");
+    let ua = wide(&ua);
+    let host = wide(host);
+    let verb = wide("GET");
+    let path = wide(path);
+    let headers = wide("Accept: application/vnd.github+json\r\n");
+
+    unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            ua.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            null(),
+            null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return None;
+        }
+        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000);
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            &policy as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let connect = WinHttpHandle(WinHttpConnect(
+            session.0,
+            host.as_ptr(),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        ));
+        if connect.0.is_null() {
+            return None;
+        }
+        let request = WinHttpHandle(WinHttpOpenRequest(
+            connect.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if request.0.is_null() {
+            return None;
+        }
+        if WinHttpSendRequest(
+            request.0,
+            headers.as_ptr(),
+            (headers.len() - 1) as u32,
+            null(),
+            0,
+            0,
+            0,
+        ) == 0
+        {
+            return None;
+        }
+        if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
+            return None;
+        }
+        let mut status: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            &mut status as *mut u32 as *mut core::ffi::c_void,
+            &mut size,
+            null_mut(),
+        ) == 0
+            || status != 200
+        {
+            return None;
+        }
+        let mut expected_length: u32 = 0;
+        let mut length_size = std::mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            &mut expected_length as *mut u32 as *mut core::ffi::c_void,
+            &mut length_size,
+            null_mut(),
+        ) == 0
+        {
+            expected_length = 0;
+        }
+        let mut out = Vec::new();
+        loop {
+            let mut available: u32 = 0;
+            if WinHttpQueryDataAvailable(request.0, &mut available) == 0 {
+                return None;
+            }
+            if available == 0 {
+                break;
+            }
+            if out.len().saturating_add(available as usize) > max_bytes {
+                return None;
+            }
+            let start = out.len();
+            out.resize(start + available as usize, 0);
+            let mut read: u32 = 0;
+            if WinHttpReadData(
+                request.0,
+                out[start..].as_mut_ptr() as *mut core::ffi::c_void,
+                available,
+                &mut read,
+            ) == 0
+            {
+                return None;
+            }
+            if read == 0 {
+                break;
+            }
+            out.truncate(start + read as usize);
+        }
+        if expected_length != 0 && out.len() != expected_length as usize {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+fn local_appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+        })
+}
+
+fn ps_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Wait for this process to exit, swap in the downloaded exe (falling back
+/// to a writable per-user copy if the current folder is protected), and
+/// start the new build. A hidden PowerShell script does the swap because a
+/// running Windows executable cannot overwrite itself.
+fn apply_update(staged: &Path, exe: &str) -> bool {
+    let dir = local_appdata_dir()
+        .map(|p| p.join("Netr"))
+        .unwrap_or_else(std::env::temp_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let script_path = dir.join("apply-update.ps1");
+    let fallback = dir.join("Netr.exe");
+    let pid = std::process::id();
+    let script = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$deadline = (Get-Date).AddSeconds(30)
+while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{
+    if ((Get-Date) -gt $deadline) {{ exit 1 }}
+    Start-Sleep -Milliseconds 200
+}}
+$staged = '{staged}'
+$target = '{target}'
+$fallback = '{fallback}'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fallback) | Out-Null
+if (Test-Path -LiteralPath $target) {{
+    $old = $target + '.old'
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    try {{
+        Move-Item -LiteralPath $target -Destination $old -Force -ErrorAction Stop
+        try {{
+            Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            Start-Process -FilePath $target
+            Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+            exit
+        }} catch {{
+            Move-Item -LiteralPath $old -Destination $target -Force -ErrorAction SilentlyContinue
+        }}
+    }} catch {{}}
+}}
+try {{
+    Copy-Item -LiteralPath $staged -Destination $fallback -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $fallback
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    exit
+}} catch {{}}
+if (Test-Path -LiteralPath $target) {{ Start-Process -FilePath $target }}
+if (Test-Path -LiteralPath $fallback) {{ Start-Process -FilePath $fallback }}
+Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+"#,
+        pid = pid,
+        staged = ps_quote(&staged.to_string_lossy()),
+        target = ps_quote(exe),
+        fallback = ps_quote(&fallback.to_string_lossy()),
+    );
+    if std::fs::write(&script_path, script).is_err() {
+        return false;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 // ---- headless preview and benchmark --------------------------------------
@@ -2239,6 +2754,10 @@ fn synthetic_app(online: bool, render: Renderer) -> App {
         history,
         autostart: false,
         settings: Settings::default(),
+        update_line: idle_update_line(),
+        update_busy: false,
+        update_manual: false,
+        last_update_check: 0,
         bar_text: String::new(),
         bar_width: 0,
         bar_key: (false, 0, 0, false, false, 0, false),
@@ -2541,6 +3060,10 @@ pub fn run() {
             history: History::new(60),
             autostart,
             settings: settings::load(),
+            update_line: idle_update_line(),
+            update_busy: false,
+            update_manual: false,
+            last_update_check: settings::last_update_check(),
             bar_text: String::new(),
             bar_width: 0,
             bar_key: (false, 0, 0, false, false, 0, false),
